@@ -1,6 +1,7 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { App } from "./App";
+import { ErrorBoundary } from "./ErrorBoundary";
 import { Panel } from "./Panel";
 import "./styles.css";
 
@@ -10,6 +11,6 @@ if (panel) document.body.classList.add("panel-window");
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
-    {panel ? <Panel /> : <App />}
+    <ErrorBoundary>{panel ? <Panel /> : <App />}</ErrorBoundary>
   </StrictMode>,
 );

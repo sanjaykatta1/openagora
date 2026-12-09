@@ -10,6 +10,7 @@ pub mod catalog;
 pub mod connections;
 pub mod context;
 pub mod daemon;
+pub(crate) mod daemon_rpc;
 pub mod desk;
 pub mod destinations;
 pub mod focus;

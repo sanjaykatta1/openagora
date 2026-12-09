@@ -2,12 +2,12 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use openagora::apps::{Engine, Status, tail};
+use openagora::apps::{self, Engine, Status, tail};
 use openagora::catalog::{Catalog, load_listing};
 use openagora::gateway::Gateway;
 use openagora::manifest::{Arch, Manifest, Os, Role};
 use openagora::paths::Paths;
-use openagora::sunday::{self, MIN_VERSION, Start};
+use openagora::sunday::{self, Start};
 use openagora::{
     agents, audit, broker, connections, context, daemon, desk, focus, history, ipc, memory, paths,
     sessions, state, t3,
@@ -407,6 +407,16 @@ enum MemoryCmd {
         #[arg(short, long)]
         yes: bool,
     },
+    /// Enable or disable Memory Wiki (`hermes-memory-wiki`) in Sunday's
+    /// dashboard: compiled subject pages, daily logs, and MEMORY.md / USER.md
+    /// from local history with zero extra LLM calls (asks first).
+    Wiki {
+        #[arg(value_parser = ["on", "off"])]
+        state: String,
+        /// Don't ask for confirmation.
+        #[arg(short, long)]
+        yes: bool,
+    },
     /// Keep Sunday's memory up to date with your coding sessions: every two
     /// hours, while OpenAgora runs, Sunday reads what changed and saves what's
     /// worth remembering (asks first).
@@ -564,7 +574,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                 let engine = Engine::new()?;
                 let items = listings
                     .iter()
-                    .map(|l| listing_json(&engine, &l.manifest))
+                    .map(|l| apps::listing_json(&engine, &l.manifest))
                     .collect::<anyhow::Result<Vec<_>>>()?;
                 println!("{}", serde_json::to_string_pretty(&items)?);
                 return Ok(());
@@ -672,7 +682,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             let engine = Engine::new()?;
             match action {
                 SundayCmd::Status { json } => {
-                    let status = sunday_json(&engine, m)?;
+                    let status = sunday::status_json(&engine, m)?;
                     if json {
                         println!("{}", serde_json::to_string_pretty(&status)?);
                     } else {
@@ -732,7 +742,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                 SundayCmd::Memory { action } => {
                     match action.unwrap_or(MemoryCmd::Status { json: false }) {
                         MemoryCmd::Status { json } => {
-                            let status = memory::status(&engine, m)?;
+                            let status = memory::status(&engine, &catalog, m)?;
                             if json {
                                 println!("{}", serde_json::to_string_pretty(&status)?);
                             } else {
@@ -779,8 +789,51 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                             audit::record(&engine.paths, &entry)?;
                             println!("Sunday uses Hermes's built-in memory only.");
                         }
+                        MemoryCmd::Wiki { state, yes } => {
+                            let status = memory::status(&engine, &catalog, m)?;
+                            let enabling = state == "on";
+                            let question = if enabling {
+                                format!(
+                                    "Enable Memory Wiki for Sunday? Shows auto-compiled subject pages, daily logs from Sunday's session history, and persistent memory in Sunday's dashboard with zero extra LLM calls. OpenAgora runs Hermes's own command for the sunday profile only:\n  {}\nIf Sunday's dashboard is already running, restart Sunday if backend plugin routes don't load.",
+                                    status.wiki.enable_commands.join("\n  ")
+                                )
+                            } else {
+                                format!(
+                                    "Disable Memory Wiki for Sunday? OpenAgora runs Hermes's own command for the sunday profile only:\n  {}\nSunday's sessions and memory files stay in Sunday's profile; restart Sunday if you also want backend plugin routes unloaded.",
+                                    status.wiki.disable_commands.join("\n  ")
+                                )
+                            };
+                            if !confirm(&question, yes)? {
+                                println!("Nothing was changed.");
+                                return Ok(());
+                            }
+                            let mut entry = audit::Entry::new("user", "memory_wiki", &state);
+                            entry.decision = "confirmed".into();
+                            entry.via = Some("command line".into());
+                            let done = if enabling {
+                                memory::wiki_on(&engine, m)
+                            } else {
+                                memory::wiki_off(&engine, m)
+                            };
+                            entry.outcome = match &done {
+                                Ok(()) => "ok".into(),
+                                Err(e) => format!("failed: {e:#}"),
+                            };
+                            audit::record(&engine.paths, &entry)?;
+                            done?;
+                            if enabling {
+                                println!(
+                                    "Memory Wiki is enabled for Sunday. Open {} in Sunday's dashboard to view it (restart Sunday if the dashboard was already running and API routes don't appear).",
+                                    status.wiki.route
+                                );
+                            } else {
+                                println!(
+                                    "Memory Wiki is disabled for Sunday (restart Sunday if the dashboard was already running to unload backend plugin routes)."
+                                );
+                            }
+                        }
                         MemoryCmd::Digest { state, yes } if state == "on" => {
-                            let agents = memory::readable_agents();
+                            let agents = memory::readable_agents(&engine, &catalog);
                             let names: Vec<&str> = agents.iter().map(|(_, n)| n.as_str()).collect();
                             let question = format!(
                                 "Keep Sunday's memory up to date with your coding sessions? Every two hours while OpenAgora runs, if a session changed, Sunday reads your sessions{} and saves what's worth remembering: decisions, conventions, open problems (with Hermes's one-shot mode, `hermes -p sunday -z …`, and only memory and OpenAgora's tools). Sunday may then always read those sessions; what it reads goes to the model provider it uses, and each run costs one turn.",
@@ -1031,7 +1084,9 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                     }
                 }
                 SessionsCmd::Allow { agent } => {
-                    let Some((id, name)) = memory::readable_agents()
+                    let catalog = load_catalog(&cli.catalog)?;
+                    let engine = Engine::new()?;
+                    let Some((id, name)) = memory::readable_agents(&engine, &catalog)
                         .into_iter()
                         .find(|(id, _)| *id == agent)
                     else {
@@ -1326,7 +1381,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             let paths = Paths::from_env()?;
             match action.unwrap_or(AgentsCmd::List { json: false }) {
                 AgentsCmd::List { json } => {
-                    let listed = agents_json(&paths)?;
+                    let listed = agents::list_json(&paths)?;
                     if json {
                         println!("{}", serde_json::to_string_pretty(&listed)?);
                     } else {
@@ -1575,37 +1630,28 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         }
         Cmd::Connections { json } => {
             let paths = Paths::from_env()?;
-            let all = connections::list(&paths)?;
             if json {
-                let rows: Vec<serde_json::Value> = all
-                    .iter()
-                    .map(|c| {
-                        serde_json::json!({
-                            "app": c.app,
-                            "connected_at": c.connected_at,
-                            "expires_at": c.expires_at,
-                            "usable": c.usable(),
-                            "can_act": c.can_act(),
-                            "scope": c.scope,
-                            "port": c.port,
-                        })
-                    })
-                    .collect();
-                println!("{}", serde_json::to_string_pretty(&rows)?);
-            } else if all.is_empty() {
-                println!("OpenAgora isn't connected to any app.");
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&connections::list_json(&paths)?)?
+                );
             } else {
-                for c in all {
-                    let state = if c.usable() {
-                        if c.can_act() {
-                            "connected"
+                let all = connections::list(&paths)?;
+                if all.is_empty() {
+                    println!("OpenAgora isn't connected to any app.");
+                } else {
+                    for c in all {
+                        let state = if c.usable() {
+                            if c.can_act() {
+                                "connected"
+                            } else {
+                                "connected, read-only"
+                            }
                         } else {
-                            "connected, read-only"
-                        }
-                    } else {
-                        "signed out: connect again"
-                    };
-                    println!("{:<10} {state}", c.app);
+                            "signed out: connect again"
+                        };
+                        println!("{:<10} {state}", c.app);
+                    }
                 }
             }
         }
@@ -1657,7 +1703,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                         Some(other) => {
                             anyhow::bail!("{other:?} isn't a coding agent (see openagora agents)")
                         }
-                        None => ("sunday".to_string(), broker::IMAGES),
+                        None => ("sunday".to_string(), broker::ANY),
                     };
                     broker::grant(
                         &paths,
@@ -1707,7 +1753,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             let paths = Paths::from_env()?;
             match action.unwrap_or(NeverCmd::List { json: false }) {
                 NeverCmd::List { json } => {
-                    let built_in = broker::built_in();
+                    let built_in = broker::built_in_rules();
                     let own = broker::user_rules(&paths)?;
                     if json {
                         println!(
@@ -2017,71 +2063,6 @@ fn describe(m: &Manifest) {
     }
 }
 
-/// The coding agents, for `openagora agents`: each built-in agent as found on
-/// this computer (asked in parallel: each agent's own command is slow to
-/// start), then the ones the user added.
-fn agents_json(paths: &Paths) -> anyhow::Result<serde_json::Value> {
-    let engine = paths.stable_exe();
-    let found: Vec<serde_json::Value> = std::thread::scope(|scope| {
-        let handles: Vec<_> = agents::AGENTS
-            .iter()
-            .map(|d| {
-                let engine = &engine;
-                scope.spawn(move || {
-                    let found = agents::find(d);
-                    let set_up = found.exe.is_some() && agents::is_set_up(&found).unwrap_or(false);
-                    let remove = agents::remove_args(&found).map(|args| agents::display(d.command, &args));
-                    let (hook, hook_remove): (Vec<String>, Vec<String>) = if d.id == "claude-code" {
-                        (
-                            agents::claude_hook::install_args(paths)
-                                .iter()
-                                .map(|args| agents::display(d.command, args))
-                                .collect(),
-                            agents::claude_hook::uninstall_args()
-                                .iter()
-                                .map(|args| agents::display(d.command, args))
-                                .collect(),
-                        )
-                    } else {
-                        (Vec::new(), Vec::new())
-                    };
-                    serde_json::json!({
-                        "id": d.id,
-                        "name": d.name,
-                        "homepage": d.homepage,
-                        "custom": false,
-                        "installed": found.exe.is_some(),
-                        "command": found.exe.as_ref().map(|p| p.display().to_string()),
-                        "version": found.version,
-                        "set_up": set_up,
-                        "setup_command": agents::display(d.command, &agents::add_args(&found, engine)),
-                        "hook_commands": hook,
-                        "remove_command": remove,
-                        "hook_remove_commands": hook_remove,
-                        "remove_by_hand": agents::remove_args(&found).is_none().then(|| agents::remove_by_hand(&found)),
-                    })
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|h| h.join().unwrap_or_default())
-            .collect()
-    });
-    let mut all = found;
-    for c in agents::custom(paths)? {
-        all.push(serde_json::json!({
-            "id": c.id,
-            "name": c.name,
-            "custom": true,
-            "installed": true,
-            "set_up": true,
-            "mcp_command": agents::display("", &agents::server_command(&engine, &c.id)).trim().to_string(),
-        }));
-    }
-    Ok(serde_json::Value::Array(all))
-}
-
 /// Opens a page in the user's browser: `$BROWSER` if set, else the system's
 /// own opener. Failing is fine: the address was printed too.
 fn open_in_browser(url: &str) {
@@ -2133,132 +2114,25 @@ fn confirm(question: &str, yes: bool) -> anyhow::Result<bool> {
     Ok(matches!(answer.trim().to_lowercase().as_str(), "y" | "yes"))
 }
 
-fn listing_json(engine: &Engine, m: &Manifest) -> anyhow::Result<serde_json::Value> {
-    let os = engine.os;
-    let available = m.platforms.contains(&os);
-    let steps: Vec<serde_json::Value> = m
-        .steps_for(os)
-        .map(|step| {
-            let download = step.download.as_ref().map(|d| {
-                serde_json::json!({
-                    "github": d.github,
-                    "asset": engine.arch.and_then(|a| d.asset.for_arch(a)),
-                })
-            });
-            serde_json::json!({ "download": download, "run": step.run })
-        })
-        .collect();
-    let permissions: Vec<serde_json::Value> = m
-        .agent
-        .iter()
-        .flat_map(|a| &a.permissions)
-        .map(|p| {
-            serde_json::json!({
-                "id": p.id,
-                "description": p.description,
-                "default": format!("{:?}", p.default).to_lowercase(),
-            })
-        })
-        .collect();
-    let destination = m.destination.as_ref().map(|d| {
-        serde_json::json!({"accepts": d.accepts, "deliver": d.deliver.as_str(), "adapter": d.adapter, "folder": d.folder, "url": d.url})
-    });
-    let mcp_auth = m.agent.as_ref().map(|a| match a.mcp.auth {
-        openagora::manifest::McpAuth::Oauth => "oauth",
-        openagora::manifest::McpAuth::None => "none",
-    });
-    let record = engine.installed(&m.id)?;
-    let installed = record.is_some();
-    let (status, pid, url, port) = match engine.status(&m.id)? {
-        Status::Running(r) => ("running", Some(r.pid), r.url, r.port),
-        Status::Stopped if installed => ("stopped", None, None, None),
-        Status::Stopped => ("not-installed", None, None, None),
-    };
-    // The app's plain address. `url` can differ: a one-time sign-in link the
-    // app printed at startup, which only works for the first visit.
-    let home_url = match (&m.ui.url, port) {
-        (Some(template), Some(port)) => Some(template.replace("{port}", &port.to_string())),
-        _ => None,
-    };
-    Ok(serde_json::json!({
-        "id": m.id,
-        "name": m.name,
-        "summary": m.summary,
-        "category": m.category,
-        "homepage": m.homepage,
-        "source": m.source,
-        "license": m.license,
-        "platforms": m.platforms.iter().map(|o| o.to_string()).collect::<Vec<_>>(),
-        "available": available,
-        "role": format!("{:?}", m.role).to_lowercase(),
-        "profile": m.profile,
-        "ui": format!("{:?}", m.ui.kind).to_lowercase(),
-        "steps": steps,
-        "setup_notes": m.install.notes.as_ref().and_then(|notes| notes.for_os(os)),
-        "permissions": permissions,
-        "destination": destination,
-        "mcp_auth": mcp_auth,
-        "installed": installed,
-        "adopted": record.as_ref().is_some_and(|i| i.adopted),
-        "present": engine.present(m),
-        "can_open_window": m.ui.show_args.is_some(),
-        "status": status,
-        "pid": pid,
-        "url": url,
-        "home_url": home_url,
-    }))
-}
-
-/// Sunday's state for the desktop app: Hermes, its profile, the dashboard and,
-/// while the dashboard runs, Hermes's messaging gateway as Hermes reports it.
-fn sunday_json(engine: &Engine, m: &Manifest) -> anyhow::Result<serde_json::Value> {
-    let report = sunday::report(engine, m)?;
-    // A dashboard an earlier OpenAgora started outside Sunday's profile isn't
-    // Sunday's; starting Sunday replaces it.
-    let (dashboard, url, pid, port) = match engine.status(&m.id)? {
-        Status::Running(r) if r.profile == m.profile => ("running", r.url, Some(r.pid), r.port),
-        _ => ("stopped", None, None, None),
-    };
-    // Hermes's dashboard reports its own gateway; OpenAgora only shows it.
-    let gateway = port
-        .and_then(|port| {
-            let profile = m.profile.as_deref().unwrap_or("default");
-            openagora::http::get_json(port, &format!("/api/status?profile={profile}"))
-        })
-        .map(|s| {
-            serde_json::json!({
-                "running": s["gateway_running"],
-                "state": s["gateway_state"],
-                "platforms": s["gateway_platforms"],
-            })
-        });
-    Ok(serde_json::json!({
-        "id": m.id,
-        "name": m.name,
-        "profile": m.profile,
-        "hermes": report.hermes.as_ref().map(|p| p.display().to_string()),
-        "installed": report.installed,
-        "adopted": report.adopted,
-        "ask_how_to_start": report.ask_how_to_start,
-        "version": report.version.map(|v| v.to_string()),
-        "min_version": MIN_VERSION.to_string(),
-        "version_ok": report.version_ok(),
-        "setup": report.profile.as_str(),
-        "profile_dir": report.dir.as_ref().map(|p| p.display().to_string()),
-        "connected": sunday::record(engine, m)?.is_some_and(|r| r.connected),
-        "dashboard": dashboard,
-        "url": url,
-        "pid": pid,
-        "gateway": gateway,
-    }))
-}
-
 fn print_memory(status: &memory::Status) {
     println!(
         "Memory: {}",
         match &status.provider {
             Some(provider) => format!("Hermes's built-in memory, plus {provider}"),
             None => "Hermes's built-in memory (MEMORY.md and USER.md); for long-term memory: openagora sunday memory use holographic".to_string(),
+        }
+    );
+    println!(
+        "Memory Wiki: {}",
+        if status.wiki.enabled {
+            format!(
+                "on ({} in Sunday's dashboard; openagora sunday memory wiki off)",
+                status.wiki.route
+            )
+        } else if status.wiki.installed {
+            "installed, disabled (openagora sunday memory wiki on)".to_string()
+        } else {
+            "off (openagora sunday memory wiki on)".to_string()
         }
     );
     println!(
@@ -2299,6 +2173,12 @@ fn print_memory(status: &memory::Status) {
 fn print_sunday(s: &serde_json::Value) {
     let text = |v: &serde_json::Value| v.as_str().unwrap_or("unknown").to_string();
     match s["hermes"].as_str() {
+        Some(path) if s["version_ok"] == false => println!(
+            "Hermes:    {path} (version {}, Sunday needs {} or later; run `openagora update {}`)",
+            text(&s["version"]),
+            text(&s["min_version"]),
+            text(&s["id"]),
+        ),
         Some(path) => println!(
             "Hermes:    {path} (version {}, Sunday needs {} or later)",
             text(&s["version"]),

@@ -412,23 +412,27 @@ pub fn add_custom(paths: &Paths, id: &str, name: &str) -> Result<()> {
     if name.trim().is_empty() {
         bail!("give the agent a name");
     }
-    let mut all = state::read::<Customs>(&custom_file(paths))?.unwrap_or_default();
+    let path = custom_file(paths);
+    let _guard = state::lock(&path.with_extension("toml.lock"))?;
+    let mut all = state::read::<Customs>(&path)?.unwrap_or_default();
     all.agent.retain(|c| c.id != id);
     all.agent.push(Custom {
         id: id.into(),
         name: name.trim().into(),
     });
-    state::write(&custom_file(paths), &all)
+    state::write(&path, &all)
 }
 
 pub fn forget_custom(paths: &Paths, id: &str) -> Result<bool> {
-    let mut all = state::read::<Customs>(&custom_file(paths))?.unwrap_or_default();
+    let path = custom_file(paths);
+    let _guard = state::lock(&path.with_extension("toml.lock"))?;
+    let mut all = state::read::<Customs>(&path)?.unwrap_or_default();
     let before = all.agent.len();
     all.agent.retain(|c| c.id != id);
     if all.agent.len() == before {
         return Ok(false);
     }
-    state::write(&custom_file(paths), &all)?;
+    state::write(&path, &all)?;
     Ok(true)
 }
 
@@ -449,8 +453,6 @@ struct Seens {
     agent: Vec<Seen>,
 }
 
-static SEEN_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 fn seen_file(paths: &Paths) -> PathBuf {
     paths.root.join("state").join("agents-seen.toml")
 }
@@ -462,8 +464,9 @@ pub fn seen(paths: &Paths) -> Result<Vec<Seen>> {
 }
 
 fn change_seen(paths: &Paths, id: &str, edit: impl FnOnce(&mut Seen)) -> Result<()> {
-    let _guard = SEEN_WRITE.lock().unwrap();
-    let mut all = state::read::<Seens>(&seen_file(paths))?.unwrap_or_default();
+    let path = seen_file(paths);
+    let _guard = state::lock(&path.with_extension("toml.lock"))?;
+    let mut all = state::read::<Seens>(&path)?.unwrap_or_default();
     let index = match all.agent.iter().position(|s| s.id == id) {
         Some(i) => i,
         None => {
@@ -475,7 +478,7 @@ fn change_seen(paths: &Paths, id: &str, edit: impl FnOnce(&mut Seen)) -> Result<
         }
     };
     edit(&mut all.agent[index]);
-    state::write(&seen_file(paths), &all)
+    state::write(&path, &all)
 }
 
 pub fn mark_set_up(paths: &Paths, id: &str) -> Result<()> {
@@ -635,6 +638,69 @@ pub fn name(paths: &Paths, id: &str) -> Option<String> {
             .find(|c| c.id == id)
             .map(|c| c.name)
     })
+}
+
+/// Discovered and custom coding agents as JSON, for CLI and desktop IPC.
+pub fn list_json(paths: &Paths) -> Result<serde_json::Value> {
+    let engine = paths.stable_exe();
+    let found: Vec<serde_json::Value> = std::thread::scope(|scope| {
+        let handles: Vec<_> = AGENTS
+            .iter()
+            .map(|d| {
+                let engine = &engine;
+                scope.spawn(move || {
+                    let found = find(d);
+                    let set_up = found.exe.is_some() && is_set_up(&found).unwrap_or(false);
+                    let remove = remove_args(&found).map(|args| display(d.command, &args));
+                    let (hook, hook_remove): (Vec<String>, Vec<String>) = if d.id == "claude-code" {
+                        (
+                            claude_hook::install_args(paths)
+                                .iter()
+                                .map(|args| display(d.command, args))
+                                .collect(),
+                            claude_hook::uninstall_args()
+                                .iter()
+                                .map(|args| display(d.command, args))
+                                .collect(),
+                        )
+                    } else {
+                        (Vec::new(), Vec::new())
+                    };
+                    serde_json::json!({
+                        "id": d.id,
+                        "name": d.name,
+                        "homepage": d.homepage,
+                        "custom": false,
+                        "installed": found.exe.is_some(),
+                        "command": found.exe.as_ref().map(|p| p.display().to_string()),
+                        "version": found.version,
+                        "set_up": set_up,
+                        "setup_command": display(d.command, &add_args(&found, engine)),
+                        "hook_commands": hook,
+                        "remove_command": remove,
+                        "hook_remove_commands": hook_remove,
+                        "remove_by_hand": remove_args(&found).is_none().then(|| remove_by_hand(&found)),
+                    })
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or_default())
+            .collect()
+    });
+    let mut all = found;
+    for c in custom(paths)? {
+        all.push(serde_json::json!({
+            "id": c.id,
+            "name": c.name,
+            "custom": true,
+            "installed": true,
+            "set_up": true,
+            "mcp_command": display("", &server_command(&engine, &c.id)).trim().to_string(),
+        }));
+    }
+    Ok(serde_json::Value::Array(all))
 }
 
 #[cfg(test)]

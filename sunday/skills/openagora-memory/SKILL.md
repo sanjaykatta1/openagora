@@ -1,14 +1,13 @@
 ---
 name: openagora-memory
-description: Answer from what the user did in their coding agents (Claude Code, Codex, Gemini CLI, OpenCode, T3 Code) through OpenAgora, and remember their decisions across apps and sessions.
-version: 1.0.0
+description: "Recall the user's coding-agent sessions via OpenAgora (Claude Code, Codex, Gemini CLI, OpenCode, T3 Code) and remember their decisions across apps and sessions."
+version: 1.1.0
 author: OpenAgora
 license: MIT
 metadata:
   hermes:
     category: openagora
     tags: [openagora, memory, coding agents, sessions]
-    requires_tools: [mcp__openagora__coding_activity]
 ---
 
 # Remembering across apps and coding agents
@@ -19,7 +18,7 @@ Holographic, the `fact_store` tool: `add` a fact, `search` before you answer).
 OpenAgora lets you look up what the user did in their coding agents, so you
 don't need to copy it: each agent stays the source of truth.
 
-Your tools on the `openagora` MCP server (`mcp__openagora__<tool>` in Hermes):
+Your tools on the `openagora` MCP server (`mcp__openagora__<tool>` in Hermes; when they aren't in your tool list, Hermes deferred them, so load them with `tool_describe` and run them with `tool_call`):
 
 | Tool | Use it to |
 |---|---|

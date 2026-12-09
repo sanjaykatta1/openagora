@@ -25,13 +25,30 @@ async function freshUser(dashboard) {
   assert.match(await page.locator('body').innerText(), /Hermes Agent by Nous Research/);
   await page.getByRole('button', { name: 'Use Sunday' }).click();
 
-  // Installing Hermes shows its official source and steps first, then sets
-  // up Sunday's own profile and opens Hermes's own model setup.
+  // Installing Hermes shows its official source and steps first, streams live
+  // progress lines on Sunday's home screen, then sets up Sunday's own profile
+  // and opens Hermes's own model setup.
+  await app.evaluate(({ ipcMain }) => {
+    ipcMain.removeHandler('install');
+    ipcMain.handle('install', async (event, id) => {
+      const f = globalThis.fake;
+      f.calls.push(['install', id]);
+      event.sender.send('progress', { id, line: 'Downloading Hermes…' });
+      await new Promise((resolve) => { globalThis.__finishInstall = resolve; });
+      f.adopted = f.present;
+      f.clean = !f.present;
+      f.installed = true; f.present = true;
+      if (f.setup === 'unknown') f.setup = 'missing';
+      return { ok: true, stdout: '', stderr: '' };
+    });
+  });
   await page.getByRole('button', { name: 'Install Hermes' }).click();
   const dialog = page.getByRole('dialog', { name: 'Install Hermes?' });
   await dialog.waitFor();
   assert.match(await dialog.innerText(), /github\.com\/NousResearch\/hermes-agent/);
   await dialog.getByRole('button', { name: 'Install', exact: true }).click();
+  await page.locator('pre.log').filter({ hasText: 'Downloading Hermes…' }).waitFor();
+  await app.evaluate(() => globalThis.__finishInstall?.());
   await waitFor(() => dashboard.requests.includes('/models?profile=sunday'), 'the dashboard to open Hermes’s model setup');
   assert.deepEqual(await fakeCalls(app), [['install', 'hermes'], ['sunday-setup', 'default'], ['start', 'hermes']]);
   assert.match(await bar.innerText(), /Sunday/);
@@ -49,6 +66,18 @@ async function freshUser(dashboard) {
   await page.getByRole('button', { name: 'Channels', exact: true }).click();
   await waitFor(() => dashboard.requests.includes('/channels?profile=sunday'), 'the Channels page for Sunday');
   assert.equal(await bar.isVisible(), true);
+
+  // If the user navigates inside the dashboard <webview> back to '/', clicking
+  // Settings → Sunday → Channels again still navigates back to Channels.
+  await app.evaluate(({ webContents }, url) => {
+    const view = webContents.getAllWebContents().find((c) => !c.isDestroyed() && c.getType() === 'webview' && c.getURL().includes('/channels'));
+    if (!view) throw new Error('no dashboard webview on /channels');
+    void view.loadURL(url);
+  }, `${dashboard.url}?profile=sunday`);
+  await waitFor(() => dashboard.requests.at(-1) === '/?profile=sunday', 'in-webview navigation to dashboard home');
+  await page.getByRole('button', { name: /^Settings/ }).click();
+  await page.getByRole('button', { name: 'Channels', exact: true }).click();
+  await waitFor(() => dashboard.requests.filter((r) => r === '/channels?profile=sunday').length === 2, 're-navigating to Channels');
 
   // Hermes's own terminal setup for Sunday names Sunday's profile. Settings
   // remembers its tab.
@@ -93,6 +122,7 @@ async function existingHermesUser(dashboard) {
   const { app, page } = session;
 
   // An older Hermes is updated with its own command first.
+  await page.getByText(/Hermes 0\.20\.2 is installed; Sunday needs 0\.21\.3 or later/).waitFor();
   await page.getByRole('button', { name: 'Update Hermes' }).click();
 
   // Then the user decides how Sunday starts; nothing is reinstalled.
@@ -112,12 +142,14 @@ async function existingHermesUser(dashboard) {
   assert.deepEqual(session.errors, []);
   await app.close();
 
-  // Starting fresh is the other choice.
-  session = await launch({ directory, fake: freshFakeState({ present: true, setup: 'missing', dashboardUrl: dashboard.url }) });
+  // Starting fresh is the other choice; pre-release `0.21.3-rc.1` is rejected as < 0.21.3.
+  session = await launch({ directory, fake: freshFakeState({ present: true, version: '0.21.3-rc.1', setup: 'missing', dashboardUrl: dashboard.url }) });
+  await session.page.getByText(/Hermes 0\.21\.3-rc\.1 is installed; Sunday needs 0\.21\.3 or later/).waitFor();
+  await session.page.getByRole('button', { name: 'Update Hermes' }).click();
   await session.page.getByRole('radio', { name: 'Start fresh' }).check();
   await session.page.getByRole('button', { name: 'Set up Sunday' }).click();
-  await waitFor(async () => (await fakeCalls(session.app)).length >= 2, 'setup');
-  assert.deepEqual((await fakeCalls(session.app))[0], ['sunday-setup', 'fresh']);
+  await waitFor(async () => (await fakeCalls(session.app)).length >= 3, 'setup');
+  assert.deepEqual((await fakeCalls(session.app)).slice(0, 2), [['update-app', 'hermes'], ['sunday-setup', 'fresh']]);
   await session.app.close();
 }
 

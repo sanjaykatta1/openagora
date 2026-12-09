@@ -1,15 +1,18 @@
 // The store, the library and an app's page, and the question before an
 // install: the app's source, the exact steps, and what Sunday may do with it.
-import { useState } from "react";
+import { memo, useMemo, useState } from "react";
 import { bridge, osName, type App } from "./api";
 import { Dialog, ExternalLink, Monogram } from "./ui";
 
 const notAvailable = () => `Not available on ${osName(bridge?.platform)}`;
 
-export function Store(props: { apps: App[]; busy: Record<string, string>; onOpen: (id: string) => void; onInstall: (app: App) => void }) {
+export const Store = memo(function Store(props: { apps: App[]; busy: Record<string, string>; onOpen: (id: string) => void; onInstall: (app: App) => void }) {
   const [query, setQuery] = useState("");
-  const q = query.trim().toLowerCase();
-  const shown = props.apps.filter((a) => !q || [a.name, a.summary, a.category, a.id].some((f) => f.toLowerCase().includes(q)));
+  const shown = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return props.apps;
+    return props.apps.filter((a) => [a.name, a.summary, a.category, a.id].some((f) => f.toLowerCase().includes(q)));
+  }, [props.apps, query]);
   return (
     <section className="page wide">
       <header className="page-head">
@@ -35,7 +38,7 @@ export function Store(props: { apps: App[]; busy: Record<string, string>; onOpen
       )}
     </section>
   );
-}
+});
 
 type RunProps = {
   busy?: string;
@@ -46,7 +49,7 @@ type RunProps = {
   onOpenWindow: (app: App) => void;
 };
 
-export function Library(props: RunProps & { apps: App[]; busyById: Record<string, string>; onOpenPage: (id: string) => void; onBrowse: () => void }) {
+export const Library = memo(function Library(props: RunProps & { apps: App[]; busyById: Record<string, string>; onOpenPage: (id: string) => void; onBrowse: () => void }) {
   return (
     <section className="page">
       <header className="page-head"><h1>Library</h1></header>
@@ -70,7 +73,7 @@ export function Library(props: RunProps & { apps: App[]; busyById: Record<string
       )}
     </section>
   );
-}
+});
 
 /** Open, start, stop or reinstall, as the app's state allows. */
 function RunButtons(props: RunProps & { app: App }) {
@@ -90,7 +93,7 @@ function RunButtons(props: RunProps & { app: App }) {
   );
 }
 
-export function Detail(props: RunProps & { app: App; progress: string[]; back: string; onBack: () => void; onUninstall: (app: App) => void }) {
+export const Detail = memo(function Detail(props: RunProps & { app: App; progress: string[]; back: string; onBack: () => void; onUninstall: (app: App) => void }) {
   const { app } = props;
   const [removing, setRemoving] = useState(false);
   const agent = app.role === "agent";
@@ -128,7 +131,7 @@ export function Detail(props: RunProps & { app: App; progress: string[]; back: s
       )}
     </section>
   );
-}
+});
 
 /** Before installing: where it comes from, the exact steps, and what Sunday may do with it. */
 export function InstallDialog(props: { app: App; onCancel: () => void; onConfirm: () => void }) {

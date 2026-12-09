@@ -30,21 +30,49 @@ export function useToast(): [ReactNode, Notify] {
 }
 
 /** Reads something from the engine when the screen shows, and again on
- *  `reload`. A failure goes to the toast. */
-export function useEngine<T>(read: (bridge: Bridge) => Promise<T>): [T | null, () => Promise<void>] {
+ *  `reload`. Optional `initial` + `ready` avoid redundant IPC calls when a
+ *  parent already fetched a snapshot; `revalidate` still displays `initial`
+ *  immediately while refreshing in the background. */
+export function useEngine<T>(
+  read: (bridge: Bridge) => Promise<T>,
+  options?: { initial?: T | null; ready?: boolean; revalidate?: boolean; onUpdate?: (value: T) => void },
+): [T | null, () => Promise<void>] {
+  const ready = options?.ready ?? true;
+  const initial = options?.initial;
+  const revalidate = options?.revalidate ?? false;
   const notify = useNotify();
-  const [value, setValue] = useState<T | null>(null);
+  const [value, setValue] = useState<T | null>(initial ?? null);
   const reader = useRef(read);
   reader.current = read;
+  const onUpdate = useRef(options?.onUpdate);
+  onUpdate.current = options?.onUpdate;
+  const fetched = useRef(false);
+
+  useEffect(() => {
+    if (initial !== undefined && initial !== null) {
+      setValue(initial);
+    }
+  }, [initial]);
+
   const reload = useCallback(async () => {
     if (!bridge) return;
     try {
-      setValue(await reader.current(bridge));
+      const next = await reader.current(bridge);
+      setValue(next);
+      onUpdate.current?.(next);
     } catch (e) {
       notify(errorText(e), true);
     }
   }, [notify]);
-  useEffect(() => { void reload(); }, [reload]);
+
+  useEffect(() => {
+    if (!ready || fetched.current) return;
+    fetched.current = true;
+    if (initial === undefined || initial === null || revalidate) {
+      void reload();
+    }
+  }, [ready, initial, revalidate, reload]);
+
   return [value, reload];
 }
 
@@ -84,7 +112,11 @@ export function Dialog(props: { title: string; label?: string; alert?: boolean; 
     if (!onCancel) return;
     const onKey = (e: KeyboardEvent) => e.key === "Escape" && onCancel();
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    const offEscape = bridge?.onDialogEscape?.(onCancel);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      offEscape?.();
+    };
   }, [onCancel]);
   return (
     <div className="modal-backdrop" onClick={props.alert ? undefined : onCancel}>

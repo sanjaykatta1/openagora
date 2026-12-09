@@ -17,6 +17,7 @@ contextBridge.exposeInMainWorld("openagora", {
   updateApp: (id: string) => ipcRenderer.invoke("update-app", id),
   sundayStatus: () => ipcRenderer.invoke("sunday-status"),
   sundaySetup: (choice: string) => ipcRenderer.invoke("sunday-setup", choice),
+  sundayRescanPlugins: () => ipcRenderer.invoke("sunday-rescan-plugins"),
   sundayConnect: () => ipcRenderer.invoke("sunday-connect"),
   sundayDisconnect: () => ipcRenderer.invoke("sunday-disconnect"),
   answerConfirm: (id: string, allowed: boolean, choice?: string) => ipcRenderer.invoke("confirm-answer", id, allowed, choice),
@@ -34,6 +35,11 @@ contextBridge.exposeInMainWorld("openagora", {
     const handler = (_e: IpcRendererEvent, id: string) => callback(id);
     ipcRenderer.on("open-app", handler);
     return () => ipcRenderer.removeListener("open-app", handler);
+  },
+  onDialogEscape: (callback: () => void) => {
+    const handler = () => callback();
+    ipcRenderer.on("dialog-escape", handler);
+    return () => ipcRenderer.removeListener("dialog-escape", handler);
   },
   /** App tabs: the main process owns each app's page; this page only says
    *  where it shows one. */
@@ -135,6 +141,28 @@ contextBridge.exposeInMainWorld("openagora", {
     disconnect: (app: string) => ipcRenderer.invoke("app-disconnect", app),
   },
   auditLog: () => ipcRenderer.invoke("audit-log"),
+  settingsSnapshot: () => ipcRenderer.invoke("settings-snapshot"),
+  daemonPush: () => ipcRenderer.invoke("daemon-push"),
+  onCatalogChanged: (callback: () => void) => {
+    const handler = () => callback();
+    ipcRenderer.on("catalog-changed", handler);
+    return () => ipcRenderer.removeListener("catalog-changed", handler);
+  },
+  onSundayChanged: (callback: () => void) => {
+    const handler = () => callback();
+    ipcRenderer.on("sunday-changed", handler);
+    return () => ipcRenderer.removeListener("sunday-changed", handler);
+  },
+  onBackgroundChanged: (callback: () => void) => {
+    const handler = () => callback();
+    ipcRenderer.on("background-changed", handler);
+    return () => ipcRenderer.removeListener("background-changed", handler);
+  },
+  onDaemonCapabilities: (callback: (push: boolean) => void) => {
+    const handler = (_e: IpcRendererEvent, push: boolean) => callback(push);
+    ipcRenderer.on("daemon-capabilities", handler);
+    return () => ipcRenderer.removeListener("daemon-capabilities", handler);
+  },
   background: {
     indicator: () => ipcRenderer.invoke("background-indicator"),
     status: () => ipcRenderer.invoke("background-status"),
@@ -153,6 +181,7 @@ contextBridge.exposeInMainWorld("openagora", {
     state: () => ipcRenderer.invoke("memory-state"),
     use: (provider: string) => ipcRenderer.invoke("memory-use", provider),
     off: () => ipcRenderer.invoke("memory-off"),
+    wiki: (on: boolean) => ipcRenderer.invoke("memory-wiki", on),
     digest: (on: boolean) => ipcRenderer.invoke("memory-digest", on),
     revokeSessions: (agent: string) => ipcRenderer.invoke("sessions-revoke", agent),
   },

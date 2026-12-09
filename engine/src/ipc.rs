@@ -134,21 +134,21 @@ pub fn start_daemon(paths: &Paths, catalog: Option<&Path>) -> Result<()> {
         args.push(dir.display().to_string());
     }
     args.push("serve".to_string());
-    let child = process::spawn(&exe, &args, &paths.root, &log)?;
-    let pid = child.id();
-    // Not waited on: the daemon outlives this command by design.
-    drop(child);
+    let mut child = process::spawn(&exe, &args, &paths.root, &log)?;
     let deadline = Instant::now() + Duration::from_secs(15);
     while Instant::now() < deadline {
         // Up once it answers and has recorded itself.
         if paths.daemon_file().exists() && connect(paths).is_ok() {
+            process::reap(child);
             return Ok(());
         }
-        if !process::alive(pid) {
+        if !process::child_running(&mut child) {
             break;
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+    let _ = child.kill();
+    let _ = child.wait();
     bail!(
         "the OpenAgora engine did not start; see {}",
         paths.log_file("engine").display()
@@ -157,7 +157,16 @@ pub fn start_daemon(paths: &Paths, catalog: Option<&Path>) -> Result<()> {
 
 /// Sends the opening message that says what kind of client this is.
 pub fn hello(stream: &mut Stream, role: &str, client: &str) -> Result<()> {
-    let line = serde_json::json!({ "hello": { "role": role, "client": client } });
+    hello_with(stream, role, client, false)
+}
+
+/// Sends the opening message, optionally marking an MCP client as non-interactive digest.
+pub fn hello_with(stream: &mut Stream, role: &str, client: &str, digest: bool) -> Result<()> {
+    let line = if digest {
+        serde_json::json!({ "hello": { "role": role, "client": client, "digest": true } })
+    } else {
+        serde_json::json!({ "hello": { "role": role, "client": client } })
+    };
     writeln!(stream, "{line}")?;
     stream.flush()?;
     Ok(())

@@ -3,16 +3,12 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::sync::Mutex;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::paths::Paths;
 use crate::state;
-
-/// Keeps lines from interleaving within this process.
-static WRITE: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Entry {
@@ -54,7 +50,7 @@ pub fn file(paths: &Paths) -> std::path::PathBuf {
 
 pub fn record(paths: &Paths, entry: &Entry) -> Result<()> {
     let path = file(paths);
-    let _guard = WRITE.lock().unwrap();
+    let _guard = state::lock(&path.with_extension("jsonl.lock"))?;
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
@@ -71,16 +67,69 @@ pub fn record(paths: &Paths, entry: &Entry) -> Result<()> {
 
 /// The newest `limit` entries, oldest first. Unreadable lines are skipped.
 pub fn read(paths: &Paths, limit: usize) -> Result<Vec<Entry>> {
-    let text = match fs::read_to_string(file(paths)) {
-        Ok(text) => text,
+    use std::io::{Read, Seek, SeekFrom};
+
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let mut file = match fs::File::open(file(paths)) {
+        Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e.into()),
     };
-    let entries: Vec<Entry> = text
-        .lines()
-        .filter_map(|line| serde_json::from_str(line).ok())
-        .collect();
-    Ok(entries[entries.len().saturating_sub(limit)..].to_vec())
+    let mut pos = file.metadata()?.len();
+    if pos == 0 {
+        return Ok(Vec::new());
+    }
+
+    const CHUNK: usize = 8192;
+    let mut reversed = Vec::with_capacity(limit.min(512));
+    let mut carry: Vec<u8> = Vec::new();
+    let mut at_eof = true;
+
+    while pos > 0 && reversed.len() < limit {
+        let read_len = (pos as usize).min(CHUNK);
+        pos -= read_len as u64;
+        file.seek(SeekFrom::Start(pos))?;
+        let mut buf = vec![0u8; read_len];
+        file.read_exact(&mut buf)?;
+        buf.extend_from_slice(&carry);
+
+        if at_eof {
+            at_eof = false;
+            if buf.ends_with(b"\n") {
+                buf.pop();
+                if buf.ends_with(b"\r") {
+                    buf.pop();
+                }
+            }
+        }
+
+        let mut end = buf.len();
+        while reversed.len() < limit {
+            let Some(nl) = buf[..end].iter().rposition(|&b| b == b'\n') else {
+                break;
+            };
+            let slice = buf[nl + 1..end]
+                .strip_suffix(b"\r")
+                .unwrap_or(&buf[nl + 1..end]);
+            if let Ok(entry) = serde_json::from_slice::<Entry>(slice) {
+                reversed.push(entry);
+            }
+            end = nl;
+        }
+        carry = buf[..end].to_vec();
+    }
+
+    if reversed.len() < limit && pos == 0 && !carry.is_empty() {
+        let slice = carry.strip_suffix(b"\r").unwrap_or(&carry);
+        if let Ok(entry) = serde_json::from_slice::<Entry>(slice) {
+            reversed.push(entry);
+        }
+    }
+
+    reversed.reverse();
+    Ok(reversed)
 }
 
 #[cfg(test)]
@@ -104,9 +153,22 @@ mod tests {
             format!("{}garbage\n", fs::read_to_string(file(&paths)).unwrap()),
         )
         .unwrap();
-        let read = read(&paths, 10).unwrap();
-        assert_eq!(read.len(), 2);
-        assert_eq!(read[0], entry);
-        assert_eq!(read[1].action, "app_start");
+        let entries = read(&paths, 10).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0], entry);
+        assert_eq!(entries[1].action, "app_start");
+
+        // Verify limit + chunked reverse scan order.
+        for i in 0..250 {
+            record(
+                &paths,
+                &Entry::new("sunday", "ping", &format!("target-{i}")),
+            )
+            .unwrap();
+        }
+        let newest_two = read(&paths, 2).unwrap();
+        assert_eq!(newest_two.len(), 2);
+        assert_eq!(newest_two[0].target, "target-248");
+        assert_eq!(newest_two[1].target, "target-249");
     }
 }

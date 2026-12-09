@@ -1,6 +1,6 @@
 ---
 name: openagora-projects
-description: Orient across the user's git projects and worktrees with project_list, project_brief, and project_search before digging into raw sessions or files.
+description: "Orient in OpenAgora across git projects and worktrees with project_list, project_brief, and project_search."
 version: 1.0.0
 author: OpenAgora
 license: MIT
@@ -8,7 +8,6 @@ metadata:
   hermes:
     category: openagora
     tags: [openagora, projects, git, search, worktrees]
-    requires_tools: [mcp__openagora__project_list]
 ---
 
 # Working across projects
@@ -16,7 +15,10 @@ metadata:
 OpenAgora keeps a canonical project registry (pinned folders plus auto-discovered
 repositories across Claude Code, Codex, Gemini CLI, OpenCode, and T3 Code) with
 git worktrees merged under their main repo root, backed by an incremental SQLite
-FTS5 index (`project_list`, `project_brief`, `project_search`).
+FTS5 index (`project_list`, `project_brief`, `project_search`). These live on
+the `openagora` MCP server (`mcp__openagora__<tool>` in Hermes; when they aren't
+in your tool list, Hermes deferred them, so load them with `tool_describe` and
+run them with `tool_call`).
 
 ## When the user asks about a project or codebase
 

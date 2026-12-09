@@ -70,15 +70,21 @@ export function AppTab({
       tabs.place(app.id, null);
       return;
     }
-    const place = () => {
+    let frame = 0;
+    const placeNow = () => {
+      frame = 0;
       const r = element.getBoundingClientRect();
       tabs.place(app.id, { x: r.left, y: r.top, width: r.width, height: r.height });
     };
-    place();
+    const place = () => {
+      if (!frame) frame = window.requestAnimationFrame(placeNow);
+    };
+    placeNow();
     const observer = new ResizeObserver(place);
     observer.observe(element);
     window.addEventListener("resize", place);
     return () => {
+      if (frame) window.cancelAnimationFrame(frame);
       observer.disconnect();
       window.removeEventListener("resize", place);
       tabs.place(app.id, null);

@@ -126,12 +126,23 @@ export interface BackgroundStatus {
   newest?: number;
 }
 
+/** Official Memory Wiki plugin (`hermes-memory-wiki`) state for Sunday's profile. */
+export interface WikiState {
+  installed: boolean;
+  enabled: boolean;
+  needs: string;
+  route: string;
+  enable_commands: string[];
+  disable_commands: string[];
+}
+
 /** Sunday's memory; mirrors `openagora sunday memory status --json`. */
 export interface MemoryState {
   /** The memory provider Hermes uses for Sunday, or null for built-in only. */
   provider: string | null;
   /** Providers OpenAgora sets up, with Hermes's commands for each, shown before they run. */
   providers: { id: string; name: string; needs: string; commands: string[] }[];
+  wiki: WikiState;
   digest: boolean;
   /** Seconds since the epoch. */
   digest_last_run?: number;
@@ -419,6 +430,12 @@ export interface TabEvent {
   description?: string;
 }
 
+export interface SettingsSnapshot {
+  broker: BrokerState;
+  background: BackgroundStatus;
+  audit: AuditEntry[];
+}
+
 export interface Bridge {
   platform: string;
   launchAgent(id: string, action: string): Promise<void>;
@@ -433,12 +450,14 @@ export interface Bridge {
   updateApp(id: string): Promise<EngineResult>;
   sundayStatus(): Promise<SundayStatus>;
   sundaySetup(choice: SundaySetupChoice): Promise<EngineResult>;
+  sundayRescanPlugins(): Promise<void>;
   sundayConnect(): Promise<EngineResult>;
   sundayDisconnect(): Promise<EngineResult>;
   answerConfirm(id: string, allowed: boolean, choice?: string): Promise<void>;
   onConfirm(callback: (request: ConfirmRequest) => void): () => void;
   onConfirmDone(callback: (id: string) => void): () => void;
   onOpenApp(callback: (id: string) => void): () => void;
+  onDialogEscape(callback: () => void): () => void;
   /** App tabs. OpenAgora's main process owns each app's page; this page only
    *  says where it shows one, so a tab can pop out and back without reloading. */
   tabs: {
@@ -509,6 +528,12 @@ export interface Bridge {
   };
   /** The newest entries of the audit log, oldest first. */
   auditLog(): Promise<AuditEntry[]>;
+  settingsSnapshot?(): Promise<SettingsSnapshot | null>;
+  daemonPush?(): Promise<boolean>;
+  onCatalogChanged?(callback: () => void): () => void;
+  onSundayChanged?(callback: () => void): () => void;
+  onBackgroundChanged?(callback: () => void): () => void;
+  onDaemonCapabilities?(callback: (push: boolean) => void): () => void;
   background: {
     indicator(): Promise<BackgroundState>;
     status(): Promise<BackgroundStatus>;
@@ -523,6 +548,7 @@ export interface Bridge {
     state(): Promise<MemoryState>;
     use(provider: string): Promise<EngineResult>;
     off(): Promise<EngineResult>;
+    wiki(on: boolean): Promise<EngineResult>;
     digest(on: boolean): Promise<EngineResult>;
     revokeSessions(agent: string): Promise<EngineResult>;
   };

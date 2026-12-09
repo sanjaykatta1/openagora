@@ -2,7 +2,7 @@
 // It shows Sunday's chat (Hermes's own, from Sunday's dashboard) and what
 // Sunday can see of the window the shortcut was pressed over. The user's
 // choices here go to the engine, which keeps them and enforces them.
-import { useCallback, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { bridge, errorText, type ConfirmRequest, type ProjectInfo, type ShortcutState, type SundayStatus } from "./api";
 import { ChatView } from "./ChatView";
 import { AgentConfirm } from "./Confirm";
@@ -12,7 +12,7 @@ import { DESK_MAX_BYTES, DESK_MAX_FILES, useToast } from "./ui";
 type CaptureOptions = { allow?: "once" | "always"; key?: string; pick?: boolean };
 
 /** What Sunday can see of the window the shortcut was pressed over. */
-function Seeing(props: { state: ShortcutState | null; busy: boolean; onCapture: (options: CaptureOptions) => void }) {
+const Seeing = memo(function Seeing(props: { state: ShortcutState | null; busy: boolean; onCapture: (options: CaptureOptions) => void }) {
   const { state, busy } = props;
   if (!state) return null;
   const app = state.target?.app ?? "this window";
@@ -55,7 +55,7 @@ function Seeing(props: { state: ShortcutState | null; busy: boolean; onCapture: 
     default:
       return null;
   }
-}
+});
 
 export function Panel() {
   const [toast, notify] = useToast();
@@ -67,25 +67,56 @@ export function Panel() {
   const [busy, setBusy] = useState(false);
   const [dragging, setDragging] = useState(false);
   const picker = useRef<HTMLInputElement | null>(null);
+  const daemonPushRef = useRef(false);
+  const lastRefreshAt = useRef(0);
+  const refreshingRef = useRef<Promise<void> | null>(null);
 
   const refresh = useCallback(async () => {
     if (!bridge) return;
-    try { setStatus(await bridge.sundayStatus()); } catch { setStatus(null); }
-    try {
-      const res = await bridge.projects.list();
-      setProjects(res?.projects ?? []);
-    } catch { /* ignore if daemon not ready */ }
+    if (refreshingRef.current) return refreshingRef.current;
+    const now = Date.now();
+    if (now - lastRefreshAt.current < 400) return;
+    lastRefreshAt.current = now;
+    const run = (async () => {
+      const [statusRes, projectsRes] = await Promise.allSettled([
+        bridge!.sundayStatus(),
+        bridge!.projects.list(),
+      ]);
+      setStatus(statusRes.status === "fulfilled" ? statusRes.value : null);
+      if (projectsRes.status === "fulfilled") {
+        setProjects(projectsRes.value?.projects ?? []);
+      }
+    })().finally(() => {
+      if (refreshingRef.current === run) refreshingRef.current = null;
+    });
+    refreshingRef.current = run;
+    return run;
   }, []);
 
   useEffect(() => {
     if (!bridge) return;
     void refresh();
+    void bridge.daemonPush?.().then((push) => { daemonPushRef.current = push; }, () => {});
+    const offCaps = bridge.onDaemonCapabilities?.((push) => { daemonPushRef.current = push; });
+    const offSunday = bridge.onSundayChanged?.(() => {
+      lastRefreshAt.current = 0;
+      void refresh();
+    });
     void bridge.panel.state().then((s) => s && setState(s));
-    const offState = bridge.panel.onState((s) => { setState(s); void refresh(); });
-    const offProjects = bridge.projects.onChanged(() => void refresh());
+    const offState = bridge.panel.onState((s) => {
+      setState(s);
+      if (s.phase === "pressed" && !s.item && !daemonPushRef.current) {
+        lastRefreshAt.current = 0;
+        void refresh();
+      }
+    });
+    const offProjects = bridge.projects.onChanged(() => {
+      lastRefreshAt.current = 0;
+      void refresh();
+    });
     const offAsk = bridge.onConfirm((request) => setAsks((a) => [...a, request]));
     const offDone = bridge.onConfirmDone((id) => setAsks((a) => a.filter((r) => r.id !== id)));
-    return () => { offState(); offProjects(); offAsk(); offDone(); };
+    return () => { offCaps?.(); offSunday?.(); offProjects(); offState(); offAsk(); offDone(); };
   }, [refresh]);
 
   useEffect(() => {

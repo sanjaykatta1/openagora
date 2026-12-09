@@ -1,14 +1,13 @@
 ---
 name: openagora-handoff
-description: Hand what the user is working on (screenshots, text, links, files) to their coding agents (Claude Code, Codex, OpenCode, T3 Code and others) through OpenAgora, start tasks there, and report back.
-version: 1.2.0
+description: "Hand off to coding agents via OpenAgora: Claude Code, Codex, T3 Code, OpenCode and others; send screenshots, text, links and files, start tasks there and report back."
+version: 1.3.0
 author: OpenAgora
 license: MIT
 metadata:
   hermes:
     category: openagora
     tags: [openagora, coding agents, handoff, t3code, opencode]
-    requires_tools: [mcp__openagora__send_to]
 ---
 
 # Handing work to a coding agent
@@ -17,7 +16,7 @@ OpenAgora connects you to the user's coding agents. Each one is a destination
 with an id: `claude-code`, `codex`, `opencode`, `t3code`, and any other the user
 added. Before each of your replies, OpenAgora's note says which are ready.
 
-Your tools on the `openagora` MCP server (`mcp__openagora__<tool>` in Hermes):
+Your tools on the `openagora` MCP server (`mcp__openagora__<tool>` in Hermes; when they aren't in your tool list, Hermes deferred them, so load them with `tool_describe` and run them with `tool_call`):
 
 | Tool | Use it to |
 |---|---|

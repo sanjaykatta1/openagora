@@ -95,35 +95,72 @@ impl Paths {
     }
 }
 
+fn files_equal(a: &std::path::Path, b: &std::path::Path) -> bool {
+    use std::io::Read;
+
+    let (Ok(mut fa), Ok(mut fb)) = (std::fs::File::open(a), std::fs::File::open(b)) else {
+        return false;
+    };
+    let (Ok(ma), Ok(mb)) = (fa.metadata(), fb.metadata()) else {
+        return false;
+    };
+    if ma.len() != mb.len() {
+        return false;
+    }
+    let mut ba = [0u8; 65_536];
+    let mut bb = [0u8; 65_536];
+    loop {
+        let Ok(na) = fa.read(&mut ba) else {
+            return false;
+        };
+        if na == 0 {
+            return true;
+        }
+        if fb.read_exact(&mut bb[..na]).is_err() || ba[..na] != bb[..na] {
+            return false;
+        }
+    }
+}
+
 /// Puts a copy of the running engine at `paths.stable_exe()`, unless it is
 /// already there and identical. Returns its path.
 pub fn install_stable_exe(paths: &Paths) -> Result<PathBuf> {
     let target = paths.stable_exe();
     let current = env::current_exe().context("finding the openagora executable")?;
     let same_file = |a: &PathBuf, b: &PathBuf| matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b);
-    if same_file(&current, &target) {
-        return Ok(target);
-    }
-    let bytes =
-        std::fs::read(&current).with_context(|| format!("reading {}", current.display()))?;
-    if std::fs::read(&target).is_ok_and(|existing| existing == bytes) {
+    if same_file(&current, &target) || files_equal(&current, &target) {
         return Ok(target);
     }
     let dir = target.parent().context("no folder for the engine copy")?;
     std::fs::create_dir_all(dir)?;
-    let fresh = target.with_extension("new");
-    std::fs::write(&fresh, &bytes).with_context(|| format!("writing {}", fresh.display()))?;
+    let _guard = crate::state::lock(&target.with_extension("lock"))?;
+    let fresh = crate::state::unique_tmp(&target, "new");
+    if let Err(e) = std::fs::copy(&current, &fresh) {
+        let _ = std::fs::remove_file(&fresh);
+        return Err(e)
+            .with_context(|| format!("copying {} to {}", current.display(), fresh.display()));
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&fresh, std::fs::Permissions::from_mode(0o755))?;
+        if let Err(e) = std::fs::set_permissions(&fresh, std::fs::Permissions::from_mode(0o755)) {
+            let _ = std::fs::remove_file(&fresh);
+            return Err(e.into());
+        }
     }
     if std::fs::rename(&fresh, &target).is_err() {
         // Windows can't replace an executable that is running, but it can
         // rename it out of the way.
-        let aside = target.with_extension(format!("old-{}", crate::state::now()));
-        std::fs::rename(&target, &aside)?;
-        std::fs::rename(&fresh, &target)?;
+        let aside = crate::state::unique_tmp(&target, "old-bak");
+        if let Err(e) = std::fs::rename(&target, &aside) {
+            let _ = std::fs::remove_file(&fresh);
+            return Err(e.into());
+        }
+        if let Err(e) = std::fs::rename(&fresh, &target) {
+            let _ = std::fs::rename(&aside, &target);
+            let _ = std::fs::remove_file(&fresh);
+            return Err(e.into());
+        }
     }
     // Copies set aside earlier go once nothing runs them any more.
     if let Ok(entries) = std::fs::read_dir(dir) {

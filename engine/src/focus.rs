@@ -232,7 +232,8 @@ mod os {
     }
 
     const MAX_APP_CACHE: usize = 128;
-    static APP_CACHE: Mutex<Option<HashMap<u32, (Option<ProcStamp>, AppMeta)>>> = Mutex::new(None);
+    type AppCache = HashMap<u32, (Option<ProcStamp>, AppMeta)>;
+    static APP_CACHE: Mutex<Option<AppCache>> = Mutex::new(None);
 
     struct ObjcSelectors {
         running_app_with_pid: *const c_void,

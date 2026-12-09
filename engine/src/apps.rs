@@ -776,11 +776,9 @@ pub fn tail(path: &Path, lines: usize) -> Result<String> {
         carry = buf[..end].to_vec();
     }
 
-    if out_reversed.len() < lines && !(at_eof && carry.is_empty()) {
-        if pos == 0 {
-            let slice = carry.strip_suffix(b"\r").unwrap_or(&carry);
-            out_reversed.push(String::from_utf8_lossy(slice).into_owned());
-        }
+    if out_reversed.len() < lines && !(at_eof && carry.is_empty()) && pos == 0 {
+        let slice = carry.strip_suffix(b"\r").unwrap_or(&carry);
+        out_reversed.push(String::from_utf8_lossy(slice).into_owned());
     }
 
     out_reversed.reverse();

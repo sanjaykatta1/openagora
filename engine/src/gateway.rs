@@ -26,6 +26,7 @@ use crate::paths::Paths;
 const ANSWER_WITHIN: Duration = Duration::from_secs(300);
 
 type CustomCatalogStamp = Vec<(PathBuf, u64, Option<SystemTime>)>;
+pub(crate) type T3ClientEntry = (u16, String, Arc<crate::t3::Client>);
 
 pub struct Gateway {
     pub(crate) paths: Paths,
@@ -43,7 +44,7 @@ pub struct Gateway {
     /// Connected apps' own tools for Sunday, as last asked (`app_tools.rs`).
     pub(crate) app_tools: Mutex<BTreeMap<String, (std::time::Instant, Vec<Value>)>>,
     /// Persistent HTTP/MCP sessions to connected apps (`(port, token, client)`).
-    pub(crate) t3_clients: Mutex<BTreeMap<String, (u16, String, Arc<crate::t3::Client>)>>,
+    pub(crate) t3_clients: Mutex<BTreeMap<String, T3ClientEntry>>,
     /// Background mode's last capture (`history.rs`).
     pub(crate) background: Mutex<crate::history::Background>,
 }

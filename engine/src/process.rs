@@ -194,7 +194,7 @@ fn zombie(pid: u32) -> bool {
         )
     };
     if ret == size {
-        return info.pbi_status == libc::SZOMB as u32;
+        return info.pbi_status == libc::SZOMB;
     }
     // On macOS XNU, `kill(pid, 0)` succeeds on zombie processes while
     // `proc_pidinfo` returns 0 with `ESRCH` (`EPERM` indicates a live

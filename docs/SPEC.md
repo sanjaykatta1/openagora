@@ -228,8 +228,10 @@ Details as built:
   move. `disconnect` removes only those.
 - **Skills:** `sunday/skills/` in this repo, written to `<data>/sunday/skills/`
   on connect and whenever the engine service starts: `openagora-apps` (the store
-  tools) and `openagora-desk` (capture and the desk). Each is shown only when its
-  tools are present (`metadata.hermes.requires_tools`).
+  tools), `openagora-desk` (capture and the desk), `openagora-handoff` and
+  `openagora-memory`. They don't declare `metadata.hermes.requires_tools`: Hermes
+  defers MCP tools behind `tool_search` and hides any skill whose required tool
+  is deferred. Disconnecting removes the folder from `skills.external_dirs`.
 - **Inherited descriptors:** the engine marks every file descriptor it inherited
   (beyond stdin, stdout and stderr) close-on-exec at startup, so the engine
   service and the apps it starts don't hold open files, pipes or sockets of

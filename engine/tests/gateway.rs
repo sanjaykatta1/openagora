@@ -354,13 +354,31 @@ fn connecting_sunday_uses_hermess_own_config_command_on_sundays_profile_only() {
         read("skills.external_dirs"),
         json!([skills.display().to_string()])
     );
-    let skill = std::fs::read_to_string(skills.join("openagora/openagora-apps/SKILL.md")).unwrap();
-    assert!(skill.contains("requires_tools: [mcp__openagora__store_search]"));
-    let desk = std::fs::read_to_string(skills.join("openagora/openagora-desk/SKILL.md")).unwrap();
-    assert!(desk.contains("requires_tools: [mcp__openagora__capture_window]"));
-    let handoff =
-        std::fs::read_to_string(skills.join("openagora/openagora-handoff/SKILL.md")).unwrap();
-    assert!(handoff.contains("requires_tools: [mcp__openagora__send_to]"));
+    // Hermes defers MCP tools behind tool_search and hides any skill whose
+    // `requires_tools` names a deferred tool, so the skills must not gate on
+    // OpenAgora's tools. Hermes 1.0 also cuts index descriptions to 60
+    // characters, so each must say what it is for within them.
+    for (name, tool) in [
+        ("openagora-apps", "store_search"),
+        ("openagora-desk", "capture_window"),
+        ("openagora-handoff", "send_to"),
+        ("openagora-memory", "coding_activity"),
+    ] {
+        let text =
+            std::fs::read_to_string(skills.join(format!("openagora/{name}/SKILL.md"))).unwrap();
+        assert!(!text.contains("requires_tools"), "{name} gates on a tool");
+        assert!(text.contains(tool), "{name} no longer mentions {tool}");
+        assert!(
+            text.contains("tool_call"),
+            "{name} doesn't say how to reach deferred tools"
+        );
+        let description = text
+            .lines()
+            .find_map(|l| l.strip_prefix("description: "))
+            .unwrap();
+        let head: String = description.chars().take(60).collect();
+        assert!(head.contains("OpenAgora"), "{name}: {head:?}");
+    }
     assert_eq!(env.json(&["sunday", "status", "--json"])["connected"], true);
     // Connecting twice changes nothing more.
     env.ok(&["sunday", "connect", "--yes"]);

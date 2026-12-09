@@ -495,6 +495,84 @@ fn pending_identity_cleanup_survives_a_missing_hermes_and_retries_during_setup()
 }
 
 #[test]
+fn report_reflects_live_hermes_version_after_external_upgrade_and_handles_v1_formats() {
+    let env = Env::new();
+    env.install_hermes_by_hand();
+
+    // SemVer pre-release below MIN_VERSION (`0.21.3-rc.1 < 0.21.3`) must fail setup.
+    env.set_hermes_version("0.21.3-rc.1");
+    let pre = env.json(&["sunday", "status", "--json"]);
+    assert_eq!(pre["version"], "0.21.3-rc.1");
+    assert_eq!(pre["version_ok"], false);
+    assert!(!env.run(&["sunday", "setup", "--fresh"]).status.success());
+
+    env.set_hermes_version("0.21.6");
+    env.ok(&["sunday", "setup", "--fresh"]);
+    assert_eq!(
+        env.json(&["sunday", "status", "--json"])["version"],
+        "0.21.6"
+    );
+
+    // Repeated polls while the `hermes` binary `(mtime, len)` hasn't changed
+    // must not re-spawn `hermes --version`.
+    let version_calls = || {
+        env.hermes_calls()
+            .into_iter()
+            .filter(|c| c == "--version")
+            .count()
+    };
+    let baseline = version_calls();
+    for _ in 0..3 {
+        assert_eq!(
+            env.json(&["sunday", "status", "--json"])["version"],
+            "0.21.6"
+        );
+    }
+    assert_eq!(version_calls(), baseline);
+
+    // External Hermes upgrade (binary metadata changed) refreshes once and persists.
+    env.set_hermes_version("1.0.0");
+    let upgraded = env.json(&["sunday", "status", "--json"]);
+    assert_eq!(upgraded["version"], "1.0.0");
+    assert_eq!(upgraded["version_ok"], true);
+    assert_eq!(upgraded["setup"], "ready");
+    assert_eq!(version_calls(), baseline + 1);
+    assert_eq!(
+        env.json(&["sunday", "status", "--json"])["version"],
+        "1.0.0"
+    );
+    assert_eq!(version_calls(), baseline + 1);
+
+    // Transient `--version` failure after a binary change falls back to saved `version`.
+    fs::write(env.hermes_root().join(".fake-version-fail"), "1").unwrap();
+    env.bump_hermes_binary_mtime();
+    let fallback = env.json(&["sunday", "status", "--json"]);
+    assert_eq!(fallback["version"], "1.0.0");
+    assert_eq!(fallback["version_ok"], true);
+    fs::remove_file(env.hermes_root().join(".fake-version-fail")).unwrap();
+
+    env.set_hermes_version("1.0.0-rc.3");
+    let rc = env.json(&["sunday", "status", "--json"]);
+    assert_eq!(rc["version"], "1.0.0-rc.3");
+    assert_eq!(rc["version_ok"], true);
+
+    // Non-semver dev checkouts leave version unknown without blocking Sunday,
+    // and also cache the binary stamp so repeated polls don't re-spawn `--version`.
+    env.set_hermes_version("git.abc1234");
+    let before_dev = version_calls();
+    let dev = env.json(&["sunday", "status", "--json"]);
+    assert_eq!(dev["version"], serde_json::Value::Null);
+    assert_eq!(dev["version_ok"], serde_json::Value::Null);
+    assert_eq!(version_calls(), before_dev + 1);
+    assert_eq!(
+        env.json(&["sunday", "status", "--json"])["version"],
+        serde_json::Value::Null
+    );
+    assert_eq!(version_calls(), before_dev + 1);
+    assert_only_sunday(&env);
+}
+
+#[test]
 fn sunday_report_skips_version_poll_until_hermes_binary_changes() {
     let env = Env::new();
     env.install_hermes_by_hand();

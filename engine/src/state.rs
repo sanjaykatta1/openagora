@@ -30,6 +30,13 @@ pub struct Installed {
     pub clean: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BinaryStamp {
+    pub mtime_secs: i64,
+    pub mtime_nanos: u32,
+    pub len: u64,
+}
+
 /// The personal agent's own profile, once OpenAgora has set it up.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentProfile {
@@ -39,8 +46,12 @@ pub struct AgentProfile {
     pub profile: String,
     /// The profile's folder, as the agent reported it.
     pub dir: String,
-    /// The agent version seen at setup or update, if it could be read.
+    /// The agent version seen at setup, update, or live refresh, if known.
     pub version: Option<String>,
+    /// Binary metadata `(mtime, len)` matching `version`, so status polls avoid
+    /// re-spawning the binary until it changes.
+    #[serde(default)]
+    pub binary: Option<BinaryStamp>,
     pub set_up_at: u64,
     /// The profile uses OpenAgora's MCP gateway, per-reply hook and skills.
     #[serde(default)]
@@ -49,13 +60,6 @@ pub struct AgentProfile {
     /// disconnecting can put it back.
     #[serde(default)]
     pub hooks_auto_accept_before: Option<bool>,
-    /// Binary metadata (`modified` timestamp + byte length) when `version` was recorded.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub exe_mtime_secs: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub exe_mtime_nanos: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub exe_len: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

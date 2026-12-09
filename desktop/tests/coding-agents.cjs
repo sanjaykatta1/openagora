@@ -50,6 +50,11 @@ async function run() {
       ],
       memory: {
         provider: null, digest: false,
+        wiki: {
+          installed: false, enabled: false, needs: '0.21.6', route: '/memory-wiki',
+          enable_commands: ['hermes -p sunday plugins install hermes-memory-wiki --enable --yes-deps'],
+          disable_commands: ['hermes -p sunday plugins disable memory-wiki'],
+        },
         providers: [{ id: 'holographic', name: 'Holographic', needs: '0.21.5', commands: [
           'hermes -p sunday plugins install holographic --enable --yes-deps', 'hermes -p sunday memory setup holographic',
         ] }],
@@ -154,6 +159,57 @@ async function run() {
   await memoryRow('Long-term memory').getByRole('button', { name: 'Use Holographic…' }).waitFor();
   assert.deepEqual(await last(), ['memory-off']);
 
+  // Memory Wiki: enabled only after the user sees Hermes's command, opens at
+  // /memory-wiki after rescanning dashboard plugins, and disables/re-enables cleanly.
+  const wikiSwitch = page.getByRole('checkbox', { name: 'Memory Wiki' });
+  assert.equal(await wikiSwitch.isChecked(), false);
+  await wikiSwitch.click();
+  const wikiEnable = page.getByRole('dialog', { name: 'Enable Memory Wiki?' });
+  assert.match(await wikiEnable.innerText(), /hermes -p sunday plugins install hermes-memory-wiki --enable --yes-deps/);
+  await wikiEnable.getByRole('button', { name: 'Cancel' }).click();
+  assert.ok(!(await fakeCalls(app)).some((c) => c[0] === 'memory-wiki'));
+  assert.equal(await wikiSwitch.isChecked(), false);
+  await wikiSwitch.click();
+  await wikiEnable.getByRole('button', { name: 'Enable', exact: true }).click();
+  await waitFor(() => wikiSwitch.isChecked(), 'Memory Wiki to show as on');
+  assert.deepEqual(await last(), ['memory-wiki', true]);
+
+  await memoryRow('Memory Wiki').getByRole('button', { name: 'Open Memory Wiki' }).click();
+  await waitFor(
+    () => dashboard.requests.includes('/memory-wiki?profile=sunday'),
+    'Sunday dashboard to open Memory Wiki',
+  );
+  assert.ok(
+    dashboard.requests.includes('/api/dashboard/plugins/rescan?profile=sunday'),
+    `expected dashboard plugin rescan before opening /memory-wiki, got ${dashboard.requests}`,
+  );
+  await page.getByRole('button', { name: /^Settings/ }).click();
+  await page.getByRole('tab', { name: 'Memory' }).click();
+  const rescansBeforeOff = dashboard.requests.filter((r) => r === '/api/dashboard/plugins/rescan?profile=sunday').length;
+  await wikiSwitch.click();
+  const wikiDisable = page.getByRole('dialog', { name: 'Disable Memory Wiki?' });
+  assert.match(await wikiDisable.innerText(), /hermes -p sunday plugins disable memory-wiki/);
+  await wikiDisable.getByRole('button', { name: 'Disable', exact: true }).click();
+  await waitFor(async () => !(await wikiSwitch.isChecked()), 'Memory Wiki to show as off');
+  assert.deepEqual(await last(), ['memory-wiki', false]);
+  await waitFor(
+    () => dashboard.requests.filter((r) => r === '/api/dashboard/plugins/rescan?profile=sunday').length > rescansBeforeOff,
+    'dashboard plugin rescan after disabling Memory Wiki',
+  );
+  // Returning to Sunday resets the disabled `/memory-wiki` route back to `/`.
+  await page.getByRole('button', { name: 'Sunday', exact: true }).click();
+  await waitFor(() => dashboard.requests.at(-1) === '/?profile=sunday', 'Sunday dashboard to leave /memory-wiki after disabling');
+  await page.getByRole('button', { name: /^Settings/ }).click();
+  await page.getByRole('tab', { name: 'Memory' }).click();
+
+  // Re-enabling an installed Memory Wiki plugin shows `plugins enable memory-wiki`.
+  await wikiSwitch.click();
+  assert.match(
+    await page.getByRole('dialog', { name: 'Enable Memory Wiki?' }).innerText(),
+    /hermes -p sunday plugins enable memory-wiki/,
+  );
+  await page.getByRole('dialog', { name: 'Enable Memory Wiki?' }).getByRole('button', { name: 'Cancel' }).click();
+
   // The digest says what it reads, and what it costs, before it is on.
   const sessions = page.getByRole('list', { name: 'Coding sessions Sunday can read' });
   assert.match(await sessions.innerText(), /Claude Code\s+Asks first/);
@@ -180,6 +236,7 @@ async function run() {
   await page.getByRole('tab', { name: 'Activity' }).click();
   const log = page.getByRole('list', { name: 'Audit log' });
   const lines = async () => (await log.getByRole('listitem').allInnerTexts()).map((t) => t.replace(/\s+/g, ' '));
+  await waitFor(async () => (await lines()).length === 3, 'the audit log to load');
   let listed = await lines();
   assert.equal(listed.length, 3);
   assert.match(listed[0], /^Sunday read coding sessions: codex — you said no in OpenAgora's window; not read/);

@@ -108,7 +108,15 @@ export function SundayHome(props: {
       ? <p className="muted">Not available on {osName(bridge.platform)}</p>
       : primary("Install Hermes", props.onInstall, !listing);
   } else if (stage === "update") {
-    body = primary("Update Hermes", props.onUpdate);
+    body = <>
+      <p className="muted" role="status">
+        {status?.version
+          ? `Hermes ${status.version} is installed; Sunday needs ${status.min_version} or later. Updates run `
+          : `Sunday needs Hermes ${status?.min_version ?? "0.21.3"} or later. Updates run `}
+        <code>hermes update</code>.
+      </p>
+      {primary("Update Hermes", props.onUpdate)}
+    </>;
   } else if (stage === "choose") {
     body = <>
       <fieldset className="choices" disabled={!!busy}>
@@ -181,13 +189,17 @@ export function SundayDashboard(props: { status: SundayStatus; visible: boolean;
   const ref = useRef<WebviewElement | null>(null);
   const [src] = useState(() => dashboardUrl(status.url!, props.route, status.profile));
   const shown = useRef(src);
+  const seqRef = useRef(props.routeSeq ?? 0);
   const ready = useRef(false);
   const pendingUrl = useRef<string | null>(null);
   const [failure, setFailure] = useState<string | null>(null);
 
   useEffect(() => {
     const target = dashboardUrl(status.url!, props.route, status.profile);
-    if (target === shown.current) {
+    const seq = props.routeSeq ?? 0;
+    const seqChanged = seq !== seqRef.current;
+    seqRef.current = seq;
+    if (target === shown.current && !seqChanged) {
       pendingUrl.current = null;
       return;
     }

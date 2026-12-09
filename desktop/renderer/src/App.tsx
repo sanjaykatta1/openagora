@@ -235,9 +235,20 @@ export function App() {
 
   /** One of Hermes's own pages, in Sunday's dashboard. */
   const openDashboardPage = async (route: string) => {
+    if (route === "/memory-wiki" && stage === "running") {
+      await bridge?.sundayRescanPlugins().catch(() => {});
+    }
     setDashboardNav((prev) => ({ route, seq: prev.seq + 1 }));
     setView({ kind: "sunday" });
     if (stage === "start" && agentListing) await act(agentListing, "start", "Starting Sunday…");
+  };
+
+  const handleWikiChange = (enabled: boolean) => {
+    setDashboardNav((prev) => {
+      const nextRoute = !enabled && prev.route === "/memory-wiki" ? "/" : prev.route;
+      if (stage === "running") return { route: nextRoute, seq: prev.seq + 1 };
+      return nextRoute === prev.route ? prev : { ...prev, route: nextRoute };
+    });
   };
 
   if (!preferences) return null;
@@ -311,6 +322,7 @@ export function App() {
             <Settings tab={settingsTab} onTab={setSettingsTab} sunday={chosen} status={sunday} busy={busy[SUNDAY_ID]} apps={apps}
               onConnect={(connect) => (connect ? setAskingConnect(true) : void connectSunday(false))}
               onOpenPage={(route) => void openDashboardPage(route)}
+              onWikiChange={handleWikiChange}
               onStopUsing={() => void saveAgent(null)}
               onRemove={() => agentListing && void act(agentListing, "uninstall", "Removing Sunday…")}
               background={background}

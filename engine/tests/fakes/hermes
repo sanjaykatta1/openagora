@@ -27,6 +27,10 @@ fi
 
 case "$1" in
   --version)
+    if [ -f "$root/.fake-version-fail" ]; then
+      echo "fake hermes: temporary version probe failure" >&2
+      exit 1
+    fi
     echo "Hermes Agent v$(cat "$root/.fake-version" 2>/dev/null || echo 0.21.6) (2026.10.8)"
     echo "Install directory: $root/hermes-agent"
     exit 0 ;;
@@ -181,11 +185,88 @@ case "$1" in
         exit 0 ;;
     esac ;;
   plugins)
-    if [ "$2" = install ]; then
-      mkdir -p "$home/plugins/$3"
-      echo "Installed $3 (pinned)"
-      exit 0
-    fi ;;
+    store="$home/.fake-config"
+    # Catalog entry `hermes-memory-wiki` installs into `plugins/memory-wiki`.
+    plugin_name() {
+      case "$1" in
+        hermes-memory-wiki) echo "memory-wiki" ;;
+        *) echo "$1" ;;
+      esac
+    }
+    toggle_plugin() {
+      pname="$1"
+      enable="$2"
+      mkdir -p "$store"
+      python3 - "$store" "$pname" "$enable" <<'PY'
+import json, pathlib, sys
+store = pathlib.Path(sys.argv[1])
+name = sys.argv[2]
+enable = sys.argv[3] == "1"
+def load(key):
+    p = store / key
+    if not p.exists():
+        return []
+    val = json.loads(p.read_text())
+    return val if isinstance(val, list) else []
+def save(key, items):
+    p = store / key
+    # Multi-line formatted JSON mirrors pretty config outputs and verifies OpenAgora's parser.
+    p.write_text(json.dumps(items, indent=2))
+enabled = load("plugins.enabled")
+disabled = load("plugins.disabled")
+if enable:
+    if name not in enabled:
+        enabled.append(name)
+    disabled = [x for x in disabled if x != name]
+else:
+    if name not in disabled:
+        disabled.append(name)
+    enabled = [x for x in enabled if x != name]
+save("plugins.enabled", enabled)
+save("plugins.disabled", disabled)
+PY
+    }
+    case "$2" in
+      install)
+        pname=$(plugin_name "$3")
+        force=
+        enable=
+        shift 3
+        while [ $# -gt 0 ]; do
+          case "$1" in
+            --force|-f) force=1 ;;
+            --enable) enable=1 ;;
+            --yes-deps|--no-deps|--no-enable) ;;
+          esac
+          shift
+        done
+        if [ -d "$home/plugins/$pname" ] && [ -z "$force" ]; then
+          echo "Plugin '$pname' already exists. Use --force or hermes plugins update $pname." >&2
+          exit 1
+        fi
+        mkdir -p "$home/plugins/$pname"
+        [ -n "$enable" ] && toggle_plugin "$pname" 1
+        echo "Installed $pname (pinned)"
+        exit 0 ;;
+      enable)
+        pname=$(plugin_name "$3")
+        if [ ! -d "$home/plugins/$pname" ]; then
+          echo "Plugin '$3' not found." >&2
+          exit 1
+        fi
+        toggle_plugin "$pname" 1
+        echo "Plugin $pname enabled."
+        exit 0 ;;
+      disable)
+        pname=$(plugin_name "$3")
+        if [ ! -d "$home/plugins/$pname" ]; then
+          echo "Plugin '$3' not found." >&2
+          exit 1
+        fi
+        toggle_plugin "$pname" 0
+        echo "Plugin $pname disabled."
+        exit 0 ;;
+    esac ;;
 esac
 echo "fake hermes: unsupported command: $*" >&2
 exit 2

@@ -90,9 +90,23 @@ impl Env {
         fs::write(work.join(".env"), "DISCORD_BOT_TOKEN=xyz\n").unwrap();
     }
 
+    pub fn bump_hermes_binary_mtime(&self) {
+        let exe = self.home.join(".local/bin/hermes");
+        if let Ok(meta) = fs::metadata(&exe) {
+            let prev = meta
+                .modified()
+                .unwrap_or_else(|_| std::time::SystemTime::now());
+            let next = prev + std::time::Duration::from_secs(1);
+            if let Ok(file) = fs::File::options().write(true).open(&exe) {
+                let _ = file.set_modified(next);
+            }
+        }
+    }
+
     pub fn set_hermes_version(&self, version: &str) {
         fs::create_dir_all(self.hermes_root()).unwrap();
         fs::write(self.hermes_root().join(".fake-version"), version).unwrap();
+        self.bump_hermes_binary_mtime();
     }
 
     /// Puts stand-in coding agents (`claude`, `codex`, `opencode`) where

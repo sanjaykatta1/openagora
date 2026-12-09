@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Container entry point. Source is mounted read-only; no host home or credentials.
+# Container entry point. Source is mounted read-only; no host home or
+# credentials, except a GITHUB_TOKEN passed in for the engine's release lookup
+# (CI passes its read-only job token; unset, the lookup goes without one).
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 # Ubuntu's mirrors can drop a package the index still lists while they

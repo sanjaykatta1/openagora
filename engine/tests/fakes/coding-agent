@@ -1,9 +1,11 @@
 #!/bin/sh
-# Stands in for Claude Code (`claude`), Codex (`codex`) and OpenCode
-# (`opencode`) in tests. Copied under each name, it acts as that tool's
-# `--version` and `mcp add|get|list|remove`, records every call in
-# $AGENT_CALLS, and keeps its MCP servers in $HOME/.fake-<tool>-mcp/. As
-# OpenCode it also runs $FAKE_OPENCODE_SERVER: OpenCode 1's `serve`, or
+# Stands in for Claude Code (`claude`), Codex (`codex`), Gemini CLI
+# (`gemini`) and OpenCode (`opencode`) in tests. Copied under each name, it
+# acts as that tool's `--version` and `mcp add|get|list|remove`, records every
+# call in $AGENT_CALLS, and keeps its MCP servers in $HOME/.fake-<tool>-mcp/.
+# As Gemini CLI it keeps them where Gemini CLI does, in its user settings file
+# (~/.gemini/settings.json, comments and all), and only with `--scope user`.
+# As OpenCode it also runs $FAKE_OPENCODE_SERVER: OpenCode 1's `serve`, or
 # OpenCode 2's `service start`, which registers the service in
 # $XDG_STATE_HOME/opencode/service.json.
 tool=$(basename "$0")
@@ -14,6 +16,7 @@ case "$1" in
     case "$tool" in
       claude) echo "2.1.300 (Claude Code)" ;;
       codex) echo "codex-cli 0.130.0" ;;
+      gemini) echo "0.26.0" ;;
       opencode) cat "$HOME/.fake-opencode-version" 2>/dev/null || echo "1.19.3" ;;
     esac
     exit 0 ;;
@@ -60,6 +63,57 @@ esac
 shift
 action=$1
 shift
+if [ "$tool" = gemini ]; then
+  # `gemini mcp add [--scope user] <name> <command> [args…] [-- args…]` and
+  # `gemini mcp remove [--scope user] <name>`, on its settings file.
+  exec python3 - "$action" "${GEMINI_CLI_HOME:-$HOME}/.gemini/settings.json" "$@" <<'PY'
+import json, os, sys
+
+action, settings, args = sys.argv[1], sys.argv[2], sys.argv[3:]
+scope, words, after = "project", [], []
+i = 0
+while i < len(args):
+    if args[i] == "--":
+        after = args[i + 1:]
+        break
+    if args[i] in ("--scope", "-s"):
+        scope = args[i + 1]
+        i += 2
+        continue
+    words.append(args[i])
+    i += 1
+if action not in ("add", "remove", "list"):
+    sys.exit(f"Unknown command: mcp {action}")
+if action != "list" and scope != "user":
+    sys.exit("Error: Please use --scope user to edit settings in the home directory.")
+try:
+    with open(settings) as f:
+        # Gemini CLI allows comments; the stand-in only knows whole-line ones.
+        current = json.loads("".join(l for l in f if not l.strip().startswith("//")) or "{}")
+except FileNotFoundError:
+    current = {}
+servers = current.setdefault("mcpServers", {})
+if action == "list":
+    print("Configured MCP servers:\n" if servers else "No MCP servers configured.")
+    for name, server in servers.items():
+        print(f"{name}: {server['command']} {' '.join(server.get('args', []))} (stdio) - Connected")
+    sys.exit(0)
+name = words[0]
+if action == "add":
+    servers[name] = {"command": words[1], "args": words[2:] + after}
+    said = f'MCP server "{name}" added to user settings. (stdio)'
+elif name in servers:
+    del servers[name]
+    said = f'Server "{name}" removed from user settings.'
+else:
+    print(f'Server "{name}" not found in user settings.')
+    sys.exit(0)
+os.makedirs(os.path.dirname(settings), exist_ok=True)
+with open(settings, "w") as f:
+    f.write("// Gemini CLI keeps comments\n" + json.dumps(current, indent=2) + "\n")
+print(said)
+PY
+fi
 case "$action" in
   add)
     # Options may come before or after the name, until `--`.

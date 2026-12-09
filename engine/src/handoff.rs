@@ -60,7 +60,7 @@ pub fn sunday_tools() -> Vec<Value> {
         tool(
             "destinations",
             "Where you can send things",
-            "The user's coding agents (Claude Code, Codex, OpenCode, …) and apps that take work (T3 Code), what each takes, and whether it's ready.",
+            "The user's coding agents (Claude Code, Codex, Gemini CLI, OpenCode, …) and apps that take work (T3 Code), what each takes, and whether it's ready.",
             json!({}),
             &[],
             true,

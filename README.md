@@ -19,7 +19,8 @@ An open-source app store for your desktop.
     sees that app's window, or reads its text, only if you allowed the app, and
     never sees password managers or private browser windows.
   - **Your coding agents:** ask Sunday to send what you're working on to Claude
-    Code, Codex or OpenCode, or to start a T3 Code thread or an OpenCode session.
+    Code, Codex, Gemini CLI or OpenCode, or to start a T3 Code thread or an
+    OpenCode session.
     Each agent is set up once, with its own command.
   - **Memory:** ask "what did I do in my coding sessions today?" and Sunday
     answers from those agents' own records, after asking you. Give it long-term

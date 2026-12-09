@@ -6,7 +6,7 @@ import { bridge, type AuditEntry } from "./api";
 
 const WHO: Record<string, string> = {
   sunday: "Sunday", user: "You", openagora: "OpenAgora",
-  "claude-code": "Claude Code", codex: "Codex", opencode: "OpenCode",
+  "claude-code": "Claude Code", codex: "Codex", "gemini-cli": "Gemini CLI", opencode: "OpenCode",
 };
 
 const WHAT: Record<string, string> = {

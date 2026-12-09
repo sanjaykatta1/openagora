@@ -217,6 +217,7 @@ openagora agents                         # coding agents on this computer, and w
 openagora agents list --json             # the same, with the exact commands, for scripts
 openagora agents setup claude-code       # claude mcp add … (and its prompt-hook plugin; --no-hook leaves it out)
 openagora agents setup codex             # codex mcp add openagora -- …
+openagora agents setup gemini-cli        # gemini mcp add --scope user openagora … -- …
 openagora agents setup opencode          # opencode mcp add openagora -- … (--global for OpenCode 2)
 openagora agents remove claude-code      # with the agent's own command (OpenCode has none: OpenAgora says how)
 openagora agents add zed --name Zed      # another MCP agent you set up yourself
@@ -243,7 +244,7 @@ open, since it asks you each time before saving into a folder.
 ## Sunday's memory and your coding sessions
 
 ```sh
-openagora sessions list --since today      # your sessions in Claude Code, Codex, OpenCode and T3 Code
+openagora sessions list --since today      # your sessions in Claude Code, Codex, Gemini CLI, OpenCode and T3 Code
 openagora sessions list --agent codex --json
 openagora sessions allow claude-code       # let Sunday always read them (otherwise it asks each time)
 openagora sessions revoke claude-code

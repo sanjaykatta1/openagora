@@ -95,7 +95,7 @@ impl Env {
         fs::write(self.hermes_root().join(".fake-version"), version).unwrap();
     }
 
-    /// Puts stand-in coding agents (`claude`, `codex`, `opencode`) where
+    /// Puts stand-in coding agents (`claude`, `codex`, `gemini`, `opencode`) where
     /// their installers would, in `~/.local/bin`. Returns the file that
     /// records every call they get.
     pub fn add_fake_agents(&mut self, names: &[&str]) -> PathBuf {
@@ -125,7 +125,8 @@ impl Env {
             .env("HERMES_CALLS", &self.calls)
             .env("FAKE_HERMES", FAKE_HERMES)
             .env("PATH", "/usr/bin:/bin")
-            .env_remove("HERMES_HOME");
+            .env_remove("HERMES_HOME")
+            .env_remove("GEMINI_CLI_HOME");
         for (k, v) in &self.extra_env {
             cmd.env(k, v);
         }
@@ -512,6 +513,7 @@ impl McpClient {
             .env("OPENAGORA_HOME", &env.data)
             .env("HERMES_CALLS", &env.calls)
             .env("PATH", "/usr/bin:/bin")
+            .env_remove("GEMINI_CLI_HOME")
             .envs(env.extra_env.iter().map(|(k, v)| (k, v)))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

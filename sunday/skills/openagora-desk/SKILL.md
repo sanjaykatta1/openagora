@@ -1,14 +1,13 @@
 ---
 name: openagora-desk
-description: See what the user is working on in any app on their computer, through OpenAgora's shortcut, captures and desk, only for apps the user allowed.
-version: 1.2.0
+description: "See the user's screen in any app via OpenAgora: shortcut, captures and desk, only for apps the user allowed."
+version: 1.3.0
 author: OpenAgora
 license: MIT
 metadata:
   hermes:
     category: openagora
     tags: [openagora, screen, capture, desk]
-    requires_tools: [mcp__openagora__capture_window]
 ---
 
 # What the user is working on
@@ -20,7 +19,7 @@ replies, OpenAgora adds a note that starts with "[OpenAgora, the current
 state…]": which app the user is in, what the shortcut captured, and what is new
 on the desk.
 
-Your tools on the `openagora` MCP server (`mcp__openagora__<tool>` in Hermes):
+Your tools on the `openagora` MCP server (`mcp__openagora__<tool>` in Hermes; when they aren't in your tool list, Hermes deferred them, so load them with `tool_describe` and run them with `tool_call`):
 
 | Tool | Use it to |
 |---|---|

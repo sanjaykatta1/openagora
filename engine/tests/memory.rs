@@ -640,6 +640,17 @@ fn sunday_keeps_what_it_remembers_and_a_digest_keeps_it_fresh() {
             "hermes -p sunday memory setup holographic",
         ]}])
     );
+    assert_eq!(
+        status["wiki"],
+        json!({
+            "installed": false,
+            "enabled": false,
+            "needs": "0.21.6",
+            "route": "/memory-wiki",
+            "enable_commands": ["hermes -p sunday plugins install hermes-memory-wiki --enable --yes-deps"],
+            "disable_commands": ["hermes -p sunday plugins disable memory-wiki"],
+        })
+    );
     assert_eq!(status["digest"], false);
     let agents: Vec<(&str, bool)> = status["sessions"]
         .as_array()
@@ -652,11 +663,9 @@ fn sunday_keeps_what_it_remembers_and_a_digest_keeps_it_fresh() {
     let skills = env
         .data
         .join("sunday/skills/openagora/openagora-memory/SKILL.md");
-    assert!(
-        fs::read_to_string(&skills)
-            .unwrap()
-            .contains("requires_tools: [mcp__openagora__coding_activity]")
-    );
+    let skill = fs::read_to_string(&skills).unwrap();
+    assert!(skill.contains("coding_activity"));
+    assert!(!skill.contains("requires_tools"));
 
     // Long-term memory: Holographic, only after a yes, and only on a Hermes
     // new enough for it.
@@ -828,5 +837,297 @@ fn sunday_keeps_what_it_remembers_and_a_digest_keeps_it_fresh() {
         rows.iter()
             .any(|r| r.starts_with("memory_provider holographic failed: ")),
         "{rows:?}"
+    );
+}
+
+#[test]
+fn memory_wiki_installs_enables_disables_and_reenables_on_sunday_only() {
+    let env = Env::new();
+    env.install_hermes_by_hand();
+    env.set_hermes_version("1.0.0");
+    env.ok(&["sunday", "setup", "--fresh"]);
+    let before = env.snapshot_outside_sunday();
+
+    // Requires explicit confirmation without a terminal.
+    assert!(
+        !env.run(&["sunday", "memory", "wiki", "on"])
+            .status
+            .success()
+    );
+    assert!(!env.sunday_dir().join("plugins/memory-wiki").exists());
+
+    // Enforces minimum Hermes version cleanly (`0.21.6`).
+    env.set_hermes_version("0.21.5");
+    let too_old = env.run(&["sunday", "memory", "wiki", "on", "--yes"]);
+    assert!(!too_old.status.success());
+    let err = String::from_utf8_lossy(&too_old.stderr);
+    assert!(
+        err.contains("Memory Wiki needs Hermes 0.21.6 or later"),
+        "{err}"
+    );
+    env.set_hermes_version("1.0.0");
+
+    // First enable installs and enables `hermes-memory-wiki` into `plugins/memory-wiki`.
+    let out = env.ok(&["sunday", "memory", "wiki", "on", "--yes"]);
+    assert!(out.contains("/memory-wiki"), "{out}");
+    assert!(env.sunday_dir().join("plugins/memory-wiki").is_dir());
+    let status = env.json(&["sunday", "memory", "status", "--json"]);
+    assert_eq!(status["wiki"]["installed"], true);
+    assert_eq!(status["wiki"]["enabled"], true);
+    assert_eq!(
+        status["wiki"]["enable_commands"],
+        json!(["hermes -p sunday plugins enable memory-wiki"])
+    );
+    assert!(
+        env.ok(&["sunday", "memory"])
+            .contains("Memory Wiki: on (/memory-wiki in Sunday's dashboard")
+    );
+
+    // Disable keeps the plugin directory on disk and flips config safely.
+    let off = env.ok(&["sunday", "memory", "wiki", "off", "--yes"]);
+    assert!(off.contains("disabled"), "{off}");
+    assert!(env.sunday_dir().join("plugins/memory-wiki").is_dir());
+    let status = env.json(&["sunday", "memory", "status", "--json"]);
+    assert_eq!(status["wiki"]["installed"], true);
+    assert_eq!(status["wiki"]["enabled"], false);
+    assert!(
+        env.ok(&["sunday", "memory"])
+            .contains("Memory Wiki: installed, disabled")
+    );
+
+    // Re-enabling runs `plugins enable memory-wiki` rather than reinstalling over an existing dir.
+    let calls_before = env.hermes_calls().len();
+    env.ok(&["sunday", "memory", "wiki", "on", "--yes"]);
+    let new_calls = &env.hermes_calls()[calls_before..];
+    assert!(
+        new_calls.contains(&"-p sunday plugins enable memory-wiki".to_string()),
+        "{new_calls:?}"
+    );
+    assert!(
+        !new_calls
+            .iter()
+            .any(|c| c.contains("plugins install hermes-memory-wiki")),
+        "{new_calls:?}"
+    );
+    assert_eq!(
+        env.json(&["sunday", "memory", "status", "--json"])["wiki"]["enabled"],
+        true
+    );
+
+    // Every Hermes call stayed within Sunday's profile and left host Hermes untouched.
+    for call in env.hermes_calls() {
+        assert!(
+            call.starts_with("-p sunday ") || call == "--version" || call.starts_with("profile "),
+            "{call}"
+        );
+    }
+    assert_eq!(env.snapshot_outside_sunday(), before);
+
+    let wiki_audit: Vec<(String, String)> = env
+        .audit()
+        .into_iter()
+        .filter(|e| e["action"] == "memory_wiki")
+        .map(|e| {
+            (
+                e["target"].as_str().unwrap().to_string(),
+                e["outcome"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    assert!(
+        wiki_audit.contains(&("on".to_string(), "ok".to_string())),
+        "{wiki_audit:?}"
+    );
+    assert!(
+        wiki_audit.contains(&("off".to_string(), "ok".to_string())),
+        "{wiki_audit:?}"
+    );
+}
+
+#[test]
+fn t3_code_is_in_readable_agents_and_ungranted_agents_do_not_hang_digest() {
+    let t3 = FakeT3::start();
+    let mut env = Env::new();
+    let home = env.home.clone();
+    claude_sessions(&home);
+    env.env("CLAUDE_CONFIG_DIR", home.join(".claude").to_str().unwrap());
+    env.env("OPENAGORA_TICK_SECONDS", "1");
+    env.env("OPENAGORA_DIGEST_SECONDS", "1");
+    env.install_hermes_by_hand();
+    env.ok(&["sunday", "setup", "--fresh"]);
+    env.ok(&["sunday", "connect", "--yes"]);
+    connect_t3(&mut env, &t3);
+
+    // T3 Code is listed as a readable agent in memory status and granted by digest on.
+    let before_on = env.json(&["sunday", "memory", "status", "--json"]);
+    let before_agents: Vec<&str> = before_on["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["agent"].as_str().unwrap())
+        .collect();
+    assert!(before_agents.contains(&"t3code"), "{before_on}");
+    assert!(before_agents.contains(&"claude-code"), "{before_on}");
+
+    env.ok(&["sunday", "memory", "digest", "on", "--yes"]);
+    let after_on = env.json(&["sunday", "memory", "status", "--json"]);
+    assert_eq!(
+        after_on["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["agent"] == "t3code")
+            .unwrap()["always"],
+        true
+    );
+
+    // coding_session on T3 Code formats the project title ("openagora"), matching coding_activity.
+    let mut sunday = McpClient::start(&env, "sunday", true);
+    let (single, error) = sunday.call(
+        "coding_session",
+        json!({"agent": "t3code", "id": "thread-1"}),
+        &mut no_questions,
+    );
+    assert!(!error, "{single}");
+    assert!(
+        single.contains("in openagora") && !single.contains("in proj-1"),
+        "{single}"
+    );
+
+    // Clear earlier oneshots by pausing digest, revoking t3code so only claude-code
+    // is always-allowed, adding a fresh Claude prompt, and re-enabling digest via revoking.
+    env.ok(&["sunday", "memory", "digest", "off", "--yes"]);
+    env.ok(&["sessions", "revoke", "t3code"]);
+    env.ok(&["daemon", "stop"]);
+
+    let claude =
+        home.join(".claude/projects/-home-u-code-app/5f0c1d2e-aaaa-4bbb-8ccc-123456789abc.jsonl");
+    let mut text = fs::read_to_string(&claude).unwrap();
+    text.push_str(&format!(
+        "{}\n",
+        json!({"type": "user", "timestamp": iso_ago(0), "message": {"role": "user", "content": "Subset digest check"}})
+    ));
+    fs::write(&claude, text).unwrap();
+
+    // Grant Always to claude-code only and enable digest directly without re-granting t3code.
+    env.ok(&["sessions", "allow", "claude-code"]);
+    fs::write(env.data.join("memory.toml"), "digest = true\n").unwrap();
+    let _again = McpClient::start(&env, "sunday", true);
+    wait_for(
+        "subset digest to run without hanging on ungranted t3code",
+        || !oneshots(&env).is_empty(),
+    );
+    let prompt = oneshots(&env).last().unwrap()["prompt"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(prompt.contains("claude-code"), "{prompt}");
+    assert!(!prompt.contains("t3code"), "{prompt}");
+}
+
+#[test]
+fn digest_enforces_always_only_session_reading_even_when_agent_omitted() {
+    let t3 = FakeT3::start();
+    let mut env = Env::new();
+    let home = env.home.clone();
+    claude_sessions(&home);
+    codex_sessions(&home);
+    env.env("CLAUDE_CONFIG_DIR", home.join(".claude").to_str().unwrap());
+    env.env("CODEX_HOME", home.join(".codex").to_str().unwrap());
+    env.env("OPENAGORA_TICK_SECONDS", "1");
+    env.env("OPENAGORA_DIGEST_SECONDS", "1");
+    env.env("FAKE_DIGEST_MCP_PROBE", "1");
+    env.install_hermes_by_hand();
+    env.ok(&["sunday", "setup", "--fresh"]);
+    env.ok(&["sunday", "connect", "--yes"]);
+    connect_t3(&mut env, &t3);
+
+    // Claude Code is Always, Codex is Once (must NOT be consumed or prompted),
+    // and T3 Code has no session grant.
+    env.ok(&["sessions", "allow", "claude-code"]);
+    openagora::broker::grant(
+        &openagora::paths::Paths {
+            root: env.data.clone(),
+        },
+        openagora::broker::Grant {
+            client: "sunday".into(),
+            source: "sessions:codex".into(),
+            source_name: "Codex sessions".into(),
+            destination: "sunday".into(),
+            family: "sessions/*".into(),
+            scope: openagora::broker::Scope::Once,
+            granted_at: 1,
+        },
+    )
+    .unwrap();
+    fs::write(env.data.join("memory.toml"), "digest = true\n").unwrap();
+
+    // Start the daemon and attach a Desktop window that panics if the digest
+    // ever tries to ask interactively.
+    env.ok(&["daemon", "start", "--json"]);
+    let _desktop = Desktop::connect_with(
+        &env,
+        json!({"pid": 4242}),
+        Some(Box::new(|req| {
+            panic!("digest must not ask desktop window: {req}")
+        })),
+    );
+
+    let replies_path = env.sunday_dir().join(".fake-mcp-replies");
+    wait_for("digest probe replies to complete", || {
+        fs::read_to_string(&replies_path)
+            .unwrap_or_default()
+            .contains("\"id\":4")
+    });
+
+    let replies: Vec<Value> = fs::read_to_string(&replies_path)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let by_id = |id: u64| {
+        replies.iter().find(|r| r["id"] == id).unwrap()["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+
+    // coding_activity({}) returned Claude Code's Always sessions and skipped Codex/T3 Code.
+    let activity_text = by_id(2);
+    assert!(
+        activity_text.contains("Fix the flaky parser test"),
+        "{activity_text}"
+    );
+    assert!(
+        activity_text.contains("memory digest only reads coding agents you always allow"),
+        "{activity_text}"
+    );
+    assert!(
+        !activity_text.contains("Add rate limiting") && !activity_text.contains("Fix the crash"),
+        "{activity_text}"
+    );
+
+    // coding_session on Once-granted Codex and ungranted T3 Code refused without asking.
+    let codex_text = by_id(3);
+    assert!(
+        codex_text.contains("memory digest only reads coding agents you always allow"),
+        "{codex_text}"
+    );
+    let t3_text = by_id(4);
+    assert!(
+        t3_text.contains("memory digest only reads coding agents you always allow"),
+        "{t3_text}"
+    );
+
+    // Codex's Once grant was NOT consumed by the headless digest.
+    let grants = env.json(&["grants", "list", "--json"]);
+    assert!(
+        grants
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|g| g["source"] == "sessions:codex" && g["scope"] == "once"),
+        "{grants}"
     );
 }

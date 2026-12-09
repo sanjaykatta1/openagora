@@ -10,6 +10,7 @@ use anyhow::{Context, Result, bail};
 
 const MAX_IDLE_STREAMS: usize = 4;
 const IDLE_TTL: Duration = Duration::from_secs(4);
+const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Debug)]
 pub struct Response {
@@ -67,7 +68,14 @@ impl KeepAlive {
             if !stream_healthy(&reader) {
                 continue;
             }
-            match send_on_stream(&mut reader, method, &payload, timeout, idempotent) {
+            match send_on_stream(
+                &mut reader,
+                method,
+                &payload,
+                timeout,
+                idempotent,
+                MAX_RESPONSE_BYTES,
+            ) {
                 Ok((response, keep)) => {
                     if keep {
                         self.return_stream(reader);
@@ -82,7 +90,14 @@ impl KeepAlive {
             }
         }
         let mut reader = BufReader::new(connect_stream(self.port, timeout)?);
-        let (response, keep) = match send_on_stream(&mut reader, method, &payload, timeout, false) {
+        let (response, keep) = match send_on_stream(
+            &mut reader,
+            method,
+            &payload,
+            timeout,
+            false,
+            MAX_RESPONSE_BYTES,
+        ) {
             Ok(ok) => ok,
             Err(AttemptError::Stale | AttemptError::StaleBeforeSend) => {
                 bail!("incomplete HTTP response")
@@ -174,6 +189,7 @@ fn send_on_stream(
     payload: &[u8],
     timeout: Duration,
     reused: bool,
+    max_bytes: usize,
 ) -> std::result::Result<(Response, bool), AttemptError> {
     {
         let stream = reader.get_ref();
@@ -195,7 +211,7 @@ fn send_on_stream(
             AttemptError::Failed(err.into())
         });
     }
-    read_response(reader, method, reused)
+    read_response(reader, method, timeout, reused, max_bytes)
 }
 
 fn is_stale_io(err: &std::io::Error) -> bool {
@@ -216,23 +232,105 @@ fn header_has_token(headers: &[(String, String)], name: &str, token: &str) -> bo
         .any(|part| part.trim().eq_ignore_ascii_case(token))
 }
 
+fn set_remaining_read_timeout(stream: &TcpStream, deadline: Instant) -> Result<()> {
+    let now = Instant::now();
+    if now >= deadline {
+        bail!("timed out reading HTTP response");
+    }
+    let remaining = deadline.saturating_duration_since(now);
+    stream.set_read_timeout(Some(remaining.max(Duration::from_millis(1))))?;
+    Ok(())
+}
+
+fn classify_read_err(err: std::io::Error, deadline: Instant) -> Result<()> {
+    if err.kind() == ErrorKind::Interrupted {
+        return Ok(());
+    }
+    if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) {
+        if Instant::now() >= deadline {
+            bail!("timed out reading HTTP response");
+        }
+        return Ok(());
+    }
+    Err(err.into())
+}
+
+fn read_line_with_deadline(
+    reader: &mut BufReader<TcpStream>,
+    line: &mut String,
+    deadline: Instant,
+) -> Result<usize> {
+    loop {
+        set_remaining_read_timeout(reader.get_ref(), deadline)?;
+        match reader.read_line(line) {
+            Ok(n) => return Ok(n),
+            Err(err) => classify_read_err(err, deadline)?,
+        }
+    }
+}
+
+fn read_with_deadline(
+    reader: &mut BufReader<TcpStream>,
+    buf: &mut [u8],
+    deadline: Instant,
+) -> Result<usize> {
+    loop {
+        set_remaining_read_timeout(reader.get_ref(), deadline)?;
+        match reader.read(buf) {
+            Ok(n) => return Ok(n),
+            Err(err) => classify_read_err(err, deadline)?,
+        }
+    }
+}
+
+fn read_exact_with_deadline(
+    reader: &mut BufReader<TcpStream>,
+    buf: &mut [u8],
+    deadline: Instant,
+) -> Result<()> {
+    let mut read = 0usize;
+    while read < buf.len() {
+        let n = read_with_deadline(reader, &mut buf[read..], deadline)?;
+        if n == 0 {
+            return Err(std::io::Error::from(ErrorKind::UnexpectedEof).into());
+        }
+        read += n;
+    }
+    Ok(())
+}
+
 fn read_response(
     reader: &mut BufReader<TcpStream>,
     method: &str,
+    timeout: Duration,
     reused: bool,
+    max_bytes: usize,
 ) -> std::result::Result<(Response, bool), AttemptError> {
+    let deadline = Instant::now() + timeout;
+    let mut header_bytes = 0usize;
     let mut status_line = String::new();
-    match reader.read_line(&mut status_line) {
-        Ok(0) => {
-            return Err(if reused {
-                AttemptError::Stale
-            } else {
-                AttemptError::Failed(anyhow::anyhow!("incomplete HTTP response"))
-            });
+    loop {
+        set_remaining_read_timeout(reader.get_ref(), deadline).map_err(AttemptError::Failed)?;
+        match reader.read_line(&mut status_line) {
+            Ok(0) => {
+                return Err(if reused {
+                    AttemptError::Stale
+                } else {
+                    AttemptError::Failed(anyhow::anyhow!("incomplete HTTP response"))
+                });
+            }
+            Ok(n) => {
+                header_bytes += n;
+                break;
+            }
+            Err(err) if reused && is_stale_io(&err) => return Err(AttemptError::Stale),
+            Err(err) => classify_read_err(err, deadline).map_err(AttemptError::Failed)?,
         }
-        Ok(_) => {}
-        Err(err) if reused && is_stale_io(&err) => return Err(AttemptError::Stale),
-        Err(err) => return Err(AttemptError::Failed(err.into())),
+    }
+    if header_bytes > max_bytes {
+        return Err(AttemptError::Failed(anyhow::anyhow!(
+            "HTTP response exceeded {max_bytes} bytes"
+        )));
     }
     let status: u16 = status_line
         .split_whitespace()
@@ -243,12 +341,19 @@ fn read_response(
     let mut headers = Vec::new();
     loop {
         let mut line = String::new();
-        let n = reader
-            .read_line(&mut line)
-            .map_err(|e| AttemptError::Failed(e.into()))?;
+        let n =
+            read_line_with_deadline(reader, &mut line, deadline).map_err(AttemptError::Failed)?;
         if n == 0 {
             return Err(AttemptError::Failed(anyhow::anyhow!(
                 "incomplete HTTP response"
+            )));
+        }
+        header_bytes = header_bytes.checked_add(n).ok_or_else(|| {
+            AttemptError::Failed(anyhow::anyhow!("HTTP response exceeds {max_bytes} bytes"))
+        })?;
+        if header_bytes > max_bytes {
+            return Err(AttemptError::Failed(anyhow::anyhow!(
+                "HTTP response exceeded {max_bytes} bytes"
             )));
         }
         let trimmed = line.trim_end_matches(['\r', '\n']);
@@ -278,44 +383,75 @@ fn read_response(
         return Ok((response, keep_alive));
     }
 
-    if response
-        .header("Transfer-Encoding")
-        .is_some_and(|v| v.eq_ignore_ascii_case("chunked"))
-    {
-        response.body = read_chunked(reader).map_err(AttemptError::Failed)?;
+    if header_has_token(&response.headers, "Transfer-Encoding", "chunked") {
+        response.body = read_chunked(reader, deadline, max_bytes.saturating_sub(header_bytes))
+            .map_err(AttemptError::Failed)?;
     } else if let Some(length) = response
         .header("Content-Length")
         .and_then(|v| v.parse::<usize>().ok())
     {
+        if length > max_bytes.saturating_sub(header_bytes) {
+            return Err(AttemptError::Failed(anyhow::anyhow!(
+                "HTTP response exceeds {max_bytes} bytes"
+            )));
+        }
         let mut body = vec![0u8; length];
-        reader
-            .read_exact(&mut body)
-            .map_err(|e| AttemptError::Failed(e.into()))?;
+        let mut read = 0usize;
+        while read < length {
+            let n = read_with_deadline(reader, &mut body[read..], deadline)
+                .map_err(AttemptError::Failed)?;
+            if n == 0 {
+                return Err(AttemptError::Failed(anyhow::anyhow!(
+                    "incomplete HTTP response"
+                )));
+            }
+            read += n;
+        }
         response.body = body;
     } else {
-        reader
-            .read_to_end(&mut response.body)
-            .map_err(|e| AttemptError::Failed(e.into()))?;
+        let mut buf = [0u8; 8192];
+        let body_cap = max_bytes.saturating_sub(header_bytes);
+        loop {
+            let n = read_with_deadline(reader, &mut buf, deadline).map_err(AttemptError::Failed)?;
+            if n == 0 {
+                break;
+            }
+            if response.body.len() + n > body_cap {
+                return Err(AttemptError::Failed(anyhow::anyhow!(
+                    "HTTP response exceeded {max_bytes} bytes"
+                )));
+            }
+            response.body.extend_from_slice(&buf[..n]);
+        }
         keep_alive = false;
     }
 
     Ok((response, keep_alive))
 }
 
-fn read_chunked(reader: &mut BufReader<TcpStream>) -> Result<Vec<u8>> {
+fn parse_chunk_size(header: &[u8]) -> Result<usize> {
+    let size_text = String::from_utf8_lossy(header);
+    usize::from_str_radix(size_text.split(';').next().unwrap_or("").trim(), 16)
+        .context("bad chunk size")
+}
+
+fn read_chunked(
+    reader: &mut BufReader<TcpStream>,
+    deadline: Instant,
+    max_body_bytes: usize,
+) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     loop {
         let mut size_line = String::new();
-        if reader.read_line(&mut size_line)? == 0 {
+        if read_line_with_deadline(reader, &mut size_line, deadline)? == 0 {
             bail!("bad chunked body");
         }
         let size_text = size_line.trim_end_matches(['\r', '\n']);
-        let size = usize::from_str_radix(size_text.split(';').next().unwrap_or("").trim(), 16)
-            .context("bad chunk size")?;
+        let size = parse_chunk_size(size_text.as_bytes())?;
         if size == 0 {
             loop {
                 let mut trailer = String::new();
-                if reader.read_line(&mut trailer)? == 0
+                if read_line_with_deadline(reader, &mut trailer, deadline)? == 0
                     || trailer.trim_end_matches(['\r', '\n']).is_empty()
                 {
                     break;
@@ -323,11 +459,21 @@ fn read_chunked(reader: &mut BufReader<TcpStream>) -> Result<Vec<u8>> {
             }
             return Ok(out);
         }
+        if size > max_body_bytes.saturating_sub(out.len()) {
+            bail!("HTTP chunk size exceeds {max_body_bytes} bytes");
+        }
         let start = out.len();
         out.resize(start + size, 0);
-        reader.read_exact(&mut out[start..start + size])?;
+        let mut read = 0usize;
+        while read < size {
+            let n = read_with_deadline(reader, &mut out[start + read..start + size], deadline)?;
+            if n == 0 {
+                bail!("truncated chunked body");
+            }
+            read += n;
+        }
         let mut crlf = [0u8; 2];
-        reader.read_exact(&mut crlf)?;
+        read_exact_with_deadline(reader, &mut crlf, deadline)?;
         if &crlf != b"\r\n" {
             bail!("truncated chunked body");
         }
@@ -343,9 +489,29 @@ pub fn request(
     body: Option<&[u8]>,
     timeout: Duration,
 ) -> Result<Response> {
+    request_with_limit(
+        method,
+        port,
+        path,
+        headers,
+        body,
+        timeout,
+        MAX_RESPONSE_BYTES,
+    )
+}
+
+fn request_with_limit(
+    method: &str,
+    port: u16,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+    timeout: Duration,
+    max_bytes: usize,
+) -> Result<Response> {
     let mut reader = BufReader::new(connect_stream(port, timeout)?);
     let payload = build_request(method, port, path, "close", headers, body);
-    match send_on_stream(&mut reader, method, &payload, timeout, false) {
+    match send_on_stream(&mut reader, method, &payload, timeout, false, max_bytes) {
         Ok((response, _)) => Ok(response),
         Err(AttemptError::StaleBeforeSend | AttemptError::Stale) => {
             bail!("incomplete HTTP response")
@@ -391,10 +557,7 @@ fn parse(raw: &[u8]) -> Result<Response> {
         body: Vec::new(),
     };
     let rest = &raw[split + 4..];
-    response.body = if response
-        .header("Transfer-Encoding")
-        .is_some_and(|v| v.eq_ignore_ascii_case("chunked"))
-    {
+    response.body = if header_has_token(&response.headers, "Transfer-Encoding", "chunked") {
         dechunk(rest)?
     } else if let Some(length) = response
         .header("Content-Length")
@@ -415,9 +578,7 @@ fn dechunk(mut data: &[u8]) -> Result<Vec<u8>> {
             .windows(2)
             .position(|w| w == b"\r\n")
             .context("bad chunked body")?;
-        let size_text = String::from_utf8_lossy(&data[..line_end]);
-        let size = usize::from_str_radix(size_text.split(';').next().unwrap_or("").trim(), 16)
-            .context("bad chunk size")?;
+        let size = parse_chunk_size(&data[..line_end])?;
         data = &data[line_end + 2..];
         if size == 0 {
             return Ok(out);
@@ -426,7 +587,10 @@ fn dechunk(mut data: &[u8]) -> Result<Vec<u8>> {
             bail!("truncated chunked body");
         }
         out.extend_from_slice(&data[..size]);
-        data = data.get(size + 2..).unwrap_or_default();
+        data = size
+            .checked_add(2)
+            .and_then(|n| data.get(n..))
+            .unwrap_or_default();
     }
 }
 
@@ -587,5 +751,112 @@ mod tests {
             b"22"
         );
         assert_eq!(connections.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn request_enforces_size_cap_deadline_and_early_framing() {
+        use std::net::TcpListener;
+
+        let serve = |handler: fn(TcpStream)| -> (u16, std::thread::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let handle = std::thread::spawn(move || {
+                if let Ok((stream, _)) = listener.accept() {
+                    handler(stream);
+                }
+            });
+            (port, handle)
+        };
+
+        // 1. Keep-alive Content-Length returns immediately without waiting for EOF.
+        let (port1, h1) = serve(|mut s| {
+            let mut req = [0u8; 256];
+            let _ = s.read(&mut req);
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi");
+            std::thread::sleep(Duration::from_secs(2));
+        });
+        let started = Instant::now();
+        let res = request("GET", port1, "/", &[], None, Duration::from_secs(2)).unwrap();
+        assert_eq!(res.body, b"hi");
+        assert!(started.elapsed() < Duration::from_secs(1));
+        drop(h1);
+
+        // 2. Keep-alive chunked returns as soon as 0\r\n\r\n arrives.
+        let (port2, h2) = serve(|mut s| {
+            let mut req = [0u8; 256];
+            let _ = s.read(&mut req);
+            let _ = s.write_all(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n",
+            );
+            std::thread::sleep(Duration::from_secs(2));
+        });
+        let started = Instant::now();
+        let res = request("GET", port2, "/", &[], None, Duration::from_secs(2)).unwrap();
+        assert_eq!(res.body, b"ok");
+        assert!(started.elapsed() < Duration::from_secs(1));
+        drop(h2);
+
+        // 3. Trickle server hits overall deadline.
+        let (port3, h3) = serve(|mut s| {
+            let mut req = [0u8; 256];
+            let _ = s.read(&mut req);
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\n\r\n");
+            for _ in 0..20 {
+                if s.write_all(b"a").is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        });
+        let err = request("GET", port3, "/", &[], None, Duration::from_millis(120)).unwrap_err();
+        assert!(format!("{err:#}").contains("timed out"), "{err:#}");
+        drop(h3);
+
+        // 4. Size cap rejects streaming bodies over limit.
+        let (port4, h4) = serve(|mut s| {
+            let mut req = [0u8; 256];
+            let _ = s.read(&mut req);
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\n\r\n");
+            let _ = s.write_all(&vec![b'x'; 1024]);
+        });
+        let err = request_with_limit("GET", port4, "/", &[], None, Duration::from_secs(1), 512)
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("exceeded 512 bytes"), "{err:#}");
+        drop(h4);
+
+        // 5. Huge Content-Length header does not overflow usize addition.
+        let (port5, h5) = serve(|mut s| {
+            let mut req = [0u8; 256];
+            let _ = s.read(&mut req);
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 18446744073709551615\r\n\r\n");
+        });
+        let err = request("GET", port5, "/", &[], None, Duration::from_secs(1)).unwrap_err();
+        assert!(format!("{err:#}").contains("exceeds"), "{err:#}");
+        drop(h5);
+
+        // 6. Huge chunk size header does not overflow size + 2.
+        let (port6, h6) = serve(|mut s| {
+            let mut req = [0u8; 256];
+            let _ = s.read(&mut req);
+            let _ = s.write_all(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\nffffffffffffffff\r\n",
+            );
+        });
+        let err = request("GET", port6, "/", &[], None, Duration::from_secs(1)).unwrap_err();
+        assert!(format!("{err:#}").contains("chunk size exceeds"), "{err:#}");
+        drop(h6);
+
+        // 7. Comma-separated Transfer-Encoding: gzip, chunked frames and dechunks cleanly.
+        let (port7, h7) = serve(|mut s| {
+            let mut req = [0u8; 256];
+            let _ = s.read(&mut req);
+            let _ = s.write_all(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n",
+            );
+            std::thread::sleep(Duration::from_secs(2));
+        });
+        let res = request("GET", port7, "/", &[], None, Duration::from_secs(2)).unwrap();
+        assert_eq!(res.body, b"ok");
+        drop(h7);
     }
 }

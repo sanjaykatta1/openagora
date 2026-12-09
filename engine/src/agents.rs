@@ -323,23 +323,27 @@ pub fn add_custom(paths: &Paths, id: &str, name: &str) -> Result<()> {
     if name.trim().is_empty() {
         bail!("give the agent a name");
     }
-    let mut all = state::read::<Customs>(&custom_file(paths))?.unwrap_or_default();
+    let path = custom_file(paths);
+    let _guard = state::lock(&path.with_extension("toml.lock"))?;
+    let mut all = state::read::<Customs>(&path)?.unwrap_or_default();
     all.agent.retain(|c| c.id != id);
     all.agent.push(Custom {
         id: id.into(),
         name: name.trim().into(),
     });
-    state::write(&custom_file(paths), &all)
+    state::write(&path, &all)
 }
 
 pub fn forget_custom(paths: &Paths, id: &str) -> Result<bool> {
-    let mut all = state::read::<Customs>(&custom_file(paths))?.unwrap_or_default();
+    let path = custom_file(paths);
+    let _guard = state::lock(&path.with_extension("toml.lock"))?;
+    let mut all = state::read::<Customs>(&path)?.unwrap_or_default();
     let before = all.agent.len();
     all.agent.retain(|c| c.id != id);
     if all.agent.len() == before {
         return Ok(false);
     }
-    state::write(&custom_file(paths), &all)?;
+    state::write(&path, &all)?;
     Ok(true)
 }
 
@@ -360,8 +364,6 @@ struct Seens {
     agent: Vec<Seen>,
 }
 
-static SEEN_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 fn seen_file(paths: &Paths) -> PathBuf {
     paths.root.join("state").join("agents-seen.toml")
 }
@@ -373,8 +375,9 @@ pub fn seen(paths: &Paths) -> Result<Vec<Seen>> {
 }
 
 fn change_seen(paths: &Paths, id: &str, edit: impl FnOnce(&mut Seen)) -> Result<()> {
-    let _guard = SEEN_WRITE.lock().unwrap();
-    let mut all = state::read::<Seens>(&seen_file(paths))?.unwrap_or_default();
+    let path = seen_file(paths);
+    let _guard = state::lock(&path.with_extension("toml.lock"))?;
+    let mut all = state::read::<Seens>(&path)?.unwrap_or_default();
     let index = match all.agent.iter().position(|s| s.id == id) {
         Some(i) => i,
         None => {
@@ -386,7 +389,7 @@ fn change_seen(paths: &Paths, id: &str, edit: impl FnOnce(&mut Seen)) -> Result<
         }
     };
     edit(&mut all.agent[index]);
-    state::write(&seen_file(paths), &all)
+    state::write(&path, &all)
 }
 
 pub fn mark_set_up(paths: &Paths, id: &str) -> Result<()> {

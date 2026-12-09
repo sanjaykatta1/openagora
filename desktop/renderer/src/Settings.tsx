@@ -32,8 +32,10 @@ export const Settings = memo(function Settings(props: {
   apps: App[];
   onConnect: (connect: boolean) => void;
   onOpenPage: (route: string) => void;
+  onWikiChange?: (enabled: boolean) => void;
   onStopUsing: () => void;
   onRemove: () => void;
+  background: BackgroundState | null;
   onBackground: (state: BackgroundState) => void;
 }) {
   const [snapshotState, setSnapshotState] = useState<{
@@ -116,8 +118,9 @@ export const Settings = memo(function Settings(props: {
       revalidate={!!revisited.privacy} onUpdate={updateBroker} onMutate={invalidateAudit} />,
     agents: () => <CodingAgentsSettings apps={props.apps} initial={snapshotState.codingAgents}
       revalidate={!!revisited.agents} onUpdate={updateAgents} onMutate={invalidateBrokerAndAudit} />,
-    memory: () => <MemorySettings onBackground={props.onBackground} initialMemory={snapshotState.memory}
-      initialBackground={snapshotState.background} ready={snapshotState.ready}
+    memory: () => <MemorySettings background={props.background} onBackground={props.onBackground}
+      onOpenPage={props.onOpenPage} onWikiChange={props.onWikiChange}
+      initialMemory={snapshotState.memory} initialBackground={snapshotState.background} ready={snapshotState.ready}
       revalidateMemory={!!revisited.memory} revalidateBackground={!!revisited.memory}
       onUpdateMemory={updateMemory} onUpdateBackground={updateBackground}
       onMutateMemory={invalidateBrokerAndAudit} onMutateBackground={invalidateAudit} />,

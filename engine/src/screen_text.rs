@@ -74,23 +74,32 @@ fn from_file(path: &Path, window: &Window) -> Result<Read, String> {
 pub fn tidy(text: &str) -> String {
     let mut out = String::new();
     let mut last = "";
+    let mut chars = 0usize;
     for line in text.lines().map(str::trim) {
         if line.is_empty() || line == last {
             continue;
         }
-        if !out.is_empty() {
-            out.push('\n');
-        }
-        out.push_str(line);
-        last = line;
-        if out.chars().count() >= MAX_CHARS {
+        if chars >= MAX_CHARS {
             break;
         }
+        if !out.is_empty() {
+            out.push('\n');
+            chars += 1;
+        }
+        let remaining = MAX_CHARS - chars;
+        match line.char_indices().nth(remaining) {
+            Some((cut, _)) => {
+                out.push_str(&line[..cut]);
+                break;
+            }
+            None => {
+                out.push_str(line);
+                chars += line.chars().count();
+                last = line;
+            }
+        }
     }
-    match out.char_indices().nth(MAX_CHARS) {
-        Some((cut, _)) => out[..cut].to_string(),
-        None => out,
-    }
+    out
 }
 
 #[cfg(target_os = "macos")]
@@ -538,6 +547,14 @@ mod tests {
         );
         let long = "é".repeat(MAX_CHARS + 10);
         assert_eq!(tidy(&long).chars().count(), MAX_CHARS);
+
+        let many = (0..70_000)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let tidied = tidy(&many);
+        assert_eq!(tidied.chars().count(), MAX_CHARS);
+        assert!(tidied.starts_with("line 0\nline 1\n"));
     }
 
     #[test]

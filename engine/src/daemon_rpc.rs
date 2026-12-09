@@ -206,13 +206,13 @@ impl Gateway {
         })
     }
 
-    fn engine(&self) -> Result<Engine, String> {
+    fn rpc_engine(&self) -> Result<Engine, String> {
         Engine::with_paths(self.paths.clone()).map_err(|e| format!("{e:#}"))
     }
 
     fn rpc_catalog_list(&self, params: &Value) -> Result<Value, String> {
         let catalog = self.catalog().map_err(|e| format!("{e:#}"))?;
-        let engine = self.engine()?;
+        let engine = self.rpc_engine()?;
         let query = params["query"].as_str();
         let items = apps::catalog_json(&engine, &catalog, query).map_err(|e| format!("{e:#}"))?;
         Ok(Value::Array(items))
@@ -223,7 +223,7 @@ impl Gateway {
         let m = catalog
             .agent()
             .ok_or_else(|| "this catalog has no personal agent".to_string())?;
-        let engine = self.engine()?;
+        let engine = self.rpc_engine()?;
         sunday::status_json(&engine, m).map_err(|e| format!("{e:#}"))
     }
 
@@ -241,7 +241,7 @@ impl Gateway {
         let m = catalog
             .agent()
             .ok_or_else(|| "this catalog has no personal agent".to_string())?;
-        let engine = self.engine()?;
+        let engine = self.rpc_engine()?;
         let res = sunday::setup(&engine, m, start, use_existing).map(|profile| {
             format!(
                 "Sunday is set up in {}'s {:?} profile ({}). Start it with: openagora start {}",
@@ -259,7 +259,7 @@ impl Gateway {
         let m = catalog
             .agent()
             .ok_or_else(|| "this catalog has no personal agent".to_string())?;
-        let engine = self.engine()?;
+        let engine = self.rpc_engine()?;
         let res = sunday::connect(&engine, m).map(|others| {
             let mut msg = "Sunday now uses OpenAgora. Start a new Sunday session to pick it up.".to_string();
             if !others.is_empty() {
@@ -281,7 +281,7 @@ impl Gateway {
         let m = catalog
             .agent()
             .ok_or_else(|| "this catalog has no personal agent".to_string())?;
-        let engine = self.engine()?;
+        let engine = self.rpc_engine()?;
         let res =
             sunday::disconnect(&engine, m).map(|()| "Sunday no longer uses OpenAgora.".to_string());
         if res.is_ok() {
@@ -329,13 +329,13 @@ impl Gateway {
         serde_json::to_value(entries).map_err(|e| format!("{e:#}"))
     }
 
-    fn acquire_busy<'a>(&'a self, id: &str, name: &str) -> Result<BusyGuard<'a>, Value> {
+    fn rpc_acquire_busy<'a>(&'a self, id: &str, name: &str) -> Result<RpcBusyGuard<'a>, Value> {
         if !self.busy.lock().unwrap().insert(id.to_string()) {
             return Err(engine_err(anyhow::anyhow!(
                 "{name} is already being installed, updated or removed. Wait for that to finish."
             )));
         }
-        Ok(BusyGuard {
+        Ok(RpcBusyGuard {
             gateway: self,
             id: id.to_string(),
         })
@@ -349,11 +349,11 @@ impl Gateway {
             .get(id)
             .map(|l| &l.manifest)
             .ok_or_else(|| format!("unknown app {id:?}"))?;
-        let _busy = match self.acquire_busy(&m.id, &m.name) {
+        let _busy = match self.rpc_acquire_busy(&m.id, &m.name) {
             Ok(g) => g,
             Err(err_val) => return Ok(err_val),
         };
-        let engine = self.engine()?;
+        let engine = self.rpc_engine()?;
         let app_id = m.id.clone();
         let on_line = |line: &str| {
             self.push_desktop("app/progress", json!({ "id": &app_id, "line": line }));
@@ -384,11 +384,11 @@ impl Gateway {
                 m.name
             )));
         }
-        let _busy = match self.acquire_busy(&m.id, &m.name) {
+        let _busy = match self.rpc_acquire_busy(&m.id, &m.name) {
             Ok(g) => g,
             Err(err_val) => return Ok(err_val),
         };
-        let engine = self.engine()?;
+        let engine = self.rpc_engine()?;
         let app_id = m.id.clone();
         let on_line = |line: &str| {
             self.push_desktop("app/progress", json!({ "id": &app_id, "line": line }));
@@ -410,11 +410,11 @@ impl Gateway {
             .get(id)
             .map(|l| &l.manifest)
             .ok_or_else(|| format!("unknown app {id:?}"))?;
-        let _busy = match self.acquire_busy(&m.id, &m.name) {
+        let _busy = match self.rpc_acquire_busy(&m.id, &m.name) {
             Ok(g) => g,
             Err(err_val) => return Ok(err_val),
         };
-        let engine = self.engine()?;
+        let engine = self.rpc_engine()?;
         let noop = |_line: &str| {};
         let res = engine.uninstall_with_progress(m, Some(&noop)).map(|note| {
             let mut out = if m.role == Role::Agent {
@@ -443,7 +443,7 @@ impl Gateway {
             .get(id)
             .map(|l| &l.manifest)
             .ok_or_else(|| format!("unknown app {id:?}"))?;
-        let engine = self.engine()?;
+        let engine = self.rpc_engine()?;
         let res = engine.start(m).map(|running| match running.url {
             Some(url) => format!("{} is running at {url} (pid {})", m.name, running.pid),
             None => format!("{} is running (pid {})", m.name, running.pid),
@@ -468,7 +468,7 @@ impl Gateway {
             .get(id)
             .map(|l| &l.manifest)
             .ok_or_else(|| format!("unknown app {id:?}"))?;
-        let engine = self.engine()?;
+        let engine = self.rpc_engine()?;
         self.drop_t3_client(&m.id);
         let res = engine.stop(m).map(|stopped| {
             if stopped {
@@ -497,7 +497,7 @@ impl Gateway {
             .get(id)
             .map(|l| &l.manifest)
             .ok_or_else(|| format!("unknown app {id:?}"))?;
-        let engine = self.engine()?;
+        let engine = self.rpc_engine()?;
         let res = engine.show(m).map(|shown| match shown {
             Some(r) => format!("Opened {} (pid {})", m.name, r.pid),
             None => format!("Asked the existing {} instance to open its window.", m.name),
@@ -645,8 +645,8 @@ impl Gateway {
         let m = catalog
             .agent()
             .ok_or_else(|| "this catalog has no personal agent".to_string())?;
-        let engine = self.engine()?;
-        let status = memory::status(&engine, m).map_err(|e| format!("{e:#}"))?;
+        let engine = self.rpc_engine()?;
+        let status = memory::status(&engine, &catalog, m).map_err(|e| format!("{e:#}"))?;
         serde_json::to_value(status).map_err(|e| format!("{e:#}"))
     }
 
@@ -659,7 +659,7 @@ impl Gateway {
         let m = catalog
             .agent()
             .ok_or_else(|| "this catalog has no personal agent".to_string())?;
-        let engine = self.engine()?;
+        let engine = self.rpc_engine()?;
         let res = (|| -> Result<String> {
             let done = memory::use_provider(&engine, m, provider);
             let outcome = match &done {
@@ -686,7 +686,7 @@ impl Gateway {
         let m = catalog
             .agent()
             .ok_or_else(|| "this catalog has no personal agent".to_string())?;
-        let engine = self.engine()?;
+        let engine = self.rpc_engine()?;
         let res = memory::memory_off(&engine, m).map(|()| {
             record_user_audit(self, "memory_provider", "off", Some("confirmed"), "ok");
             "Sunday uses Hermes's built-in memory only.".to_string()
@@ -702,9 +702,9 @@ impl Gateway {
         let m = catalog
             .agent()
             .ok_or_else(|| "this catalog has no personal agent".to_string())?;
-        let engine = self.engine()?;
+        let engine = self.rpc_engine()?;
         let res = if on {
-            let agents = memory::readable_agents();
+            let agents = memory::readable_agents(&engine, &catalog);
             let names: Vec<&str> = agents.iter().map(|(_, n)| n.as_str()).collect();
             memory::digest_on(&engine, m, &agents).map(|()| {
                 let outcome = if names.is_empty() {
@@ -1117,12 +1117,12 @@ pub(crate) fn poll_state_changes(gateway: &Gateway, prev: &mut Option<StateSnaps
     *prev = Some(next);
 }
 
-struct BusyGuard<'a> {
+struct RpcBusyGuard<'a> {
     gateway: &'a Gateway,
     id: String,
 }
 
-impl Drop for BusyGuard<'_> {
+impl Drop for RpcBusyGuard<'_> {
     fn drop(&mut self) {
         self.gateway.busy.lock().unwrap().remove(&self.id);
     }

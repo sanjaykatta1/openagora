@@ -312,6 +312,16 @@ pub fn child_running(child: &mut Child) -> bool {
     matches!(child.try_wait(), Ok(None))
 }
 
+/// Collects a detached child in a background thread once it exits, preventing
+/// zombie processes when spawned from a long-running parent like the daemon.
+pub fn reap(mut child: Child) {
+    let _ = thread::Builder::new()
+        .name("openagora-reaper".into())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+}
+
 /// Waits until `check` passes, failing early if the process exits.
 pub fn wait_healthy(child: &mut Child, timeout: Duration, check: impl Fn() -> bool) -> Result<()> {
     let deadline = Instant::now() + timeout;

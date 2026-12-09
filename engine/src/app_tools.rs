@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use crate::apps::{Engine, Status};
+use crate::apps::Status;
 use crate::audit::Entry;
 use crate::broker::{self, Scope};
 use crate::capture::SUNDAY;
@@ -28,8 +28,7 @@ impl Gateway {
     /// Apps that take work through a push adapter, with their port while they
     /// run.
     pub(crate) fn push_apps(&self) -> Vec<(Manifest, u16)> {
-        let (Ok(catalog), Ok(engine)) = (self.catalog(), Engine::with_paths(self.paths.clone()))
-        else {
+        let (Ok(catalog), Ok(engine)) = (self.catalog(), self.engine()) else {
             return Vec::new();
         };
         catalog
@@ -263,7 +262,7 @@ impl Gateway {
                     .is_some_and(|a| a.mcp.auth == McpAuth::Oauth)
             })
             .ok_or_else(|| format!("{id:?} isn't an app OpenAgora connects to"))?;
-        let engine = Engine::with_paths(self.paths.clone()).map_err(|e| format!("{e:#}"))?;
+        let engine = self.engine().map_err(|e| format!("{e:#}"))?;
         let port = match engine.status(&m.id) {
             Ok(Status::Running(r)) => r.port,
             _ => None,

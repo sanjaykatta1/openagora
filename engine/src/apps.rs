@@ -392,6 +392,7 @@ impl Engine {
                 log.display()
             );
         }
+        process::reap(child);
         if let Some(marker) = &m.ui.url_from_log_after {
             match wait_for_logged_url(&log, log_start, marker, LOGGED_URL_TIMEOUT) {
                 Some(url) => {

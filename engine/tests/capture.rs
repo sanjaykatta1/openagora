@@ -1152,3 +1152,97 @@ fn the_hook_mentions_every_new_desk_item_in_time() {
     );
     assert_eq!(env.hook("s1", false, "cli"), "");
 }
+
+#[test]
+fn read_window_and_capture_window_keep_text_and_image_once_grants_separate() {
+    let (mut env, focus) = setup();
+    let text_file = env.data.with_file_name("screen-text.json");
+    env.env("OPENAGORA_SCREEN_TEXT_FILE", text_file.to_str().unwrap());
+    let say = |entries: Value| fs::write(&text_file, entries.to_string()).unwrap();
+    on_screen(
+        &focus,
+        json!([firefox("Docs — Mozilla Firefox"), openagora_main()]),
+    );
+    say(json!({"31": {"title": "Docs — Mozilla Firefox", "text": "Hello docs"}}));
+
+    let mut sunday = McpClient::start(&env, "sunday", true);
+    let _window = connect_window(&env, None, png(4, 4));
+    let paths = openagora::paths::Paths {
+        root: env.data.clone(),
+    };
+
+    // 1. A once text/* grant cannot be used for capture_window, and a failed
+    // read_window restores the once grant.
+    openagora::broker::grant(
+        &paths,
+        openagora::broker::Grant {
+            client: "sunday".into(),
+            source: "firefox".into(),
+            source_name: "Firefox".into(),
+            destination: "sunday".into(),
+            family: openagora::broker::TEXT.into(),
+            scope: openagora::broker::Scope::Once,
+            granted_at: 1,
+        },
+    )
+    .unwrap();
+    let shot = sunday.call_raw("capture_window", json!({}), &mut no_questions);
+    let shot_text = shot["content"][0]["text"].as_str().unwrap();
+    assert!(shot_text.contains("nothing was captured"), "{shot}");
+
+    say(json!({"unavailable": "temporary failure"}));
+    let (err_text, is_err) = sunday.call("read_window", json!({}), &mut no_questions);
+    assert!(
+        is_err && err_text.contains("temporary failure"),
+        "{err_text}"
+    );
+
+    // Restored text/* once grant still works on retry, then expires.
+    say(json!({"31": {"title": "Docs — Mozilla Firefox", "text": "Restored text"}}));
+    let (ok_text, is_err) = sunday.call("read_window", json!({}), &mut no_questions);
+    assert!(!is_err && ok_text.ends_with("Restored text"), "{ok_text}");
+    let (after_text, _) = sunday.call("read_window", json!({}), &mut no_questions);
+    assert!(after_text.contains("nothing was read"), "{after_text}");
+
+    // 2. An allow-once (*/*) grant taken by a failing read_window is restored as
+    // */*, so capture_window can still consume it.
+    env.ok(&["grants", "allow", "firefox", "--name", "Firefox", "--once"]);
+    say(json!({"unavailable": "temporary failure"}));
+    let (_, is_err) = sunday.call("read_window", json!({}), &mut no_questions);
+    assert!(is_err);
+    let shot_ok = sunday.call_raw("capture_window", json!({}), &mut no_questions);
+    assert!(image_of(&shot_ok).is_some(), "{shot_ok}");
+}
+
+#[test]
+fn tab_never_capture_rules_block_capture_and_read() {
+    let (mut env, focus) = setup();
+    let text_file = env.data.with_file_name("screen-text.json");
+    env.env("OPENAGORA_SCREEN_TEXT_FILE", text_file.to_str().unwrap());
+    env.add_web_app("notes");
+    env.ok(&["grants", "allow", "openagora:notes", "--name", "Notes"]);
+    env.ok(&["never", "add", "Notes", "--app", "notes"]);
+    on_screen(&focus, json!([openagora_main(), firefox("Docs")]));
+
+    let mut sunday = McpClient::start(&env, "sunday", true);
+    let (mut window, _) = connect_window(&env, Some("notes"), png(2, 2));
+    window.notify("focus/openagora", json!({"tab": "notes"}));
+
+    let pressed = window.request("shortcut/pressed", json!({}));
+    assert_eq!(pressed["result"]["verdict"], "never", "{pressed}");
+    assert_eq!(
+        pressed["result"]["target"]["key"], "openagora:notes",
+        "{pressed}"
+    );
+
+    let shot = sunday.call_raw("capture_window", json!({}), &mut no_questions);
+    assert!(
+        shot["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("never-capture"),
+        "{shot}"
+    );
+    let (read_err, is_err) = sunday.call("read_window", json!({}), &mut no_questions);
+    assert!(is_err && read_err.contains("never-capture"), "{read_err}");
+}

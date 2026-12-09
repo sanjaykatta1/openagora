@@ -1010,3 +1010,75 @@ fn the_command_line_connects_t3_code_through_the_browser() {
     assert!(env.ok(&["disconnect", "t3code"]).contains("forgot"));
     assert!(env.ok(&["connections"]).contains("isn't connected"));
 }
+
+#[test]
+fn start_task_enforces_never_capture_rules_even_with_always_grant() {
+    let t3 = common::fake_t3::FakeT3::start();
+    let mut env = Env::new();
+    env.add_running_t3code(t3.port);
+    let focus = env.data.with_file_name("focus.json");
+    env.env("OPENAGORA_FOCUS_FILE", focus.to_str().unwrap());
+    fs::write(
+        &focus,
+        json!([{"id": 31, "pid": 77, "app": "Firefox", "key": "firefox", "title": "Crash — Mozilla Firefox"}]).to_string(),
+    )
+    .unwrap();
+    env.ok(&["grants", "allow", "firefox", "--name", "Firefox"]);
+    let mut sunday = McpClient::start(&env, "sunday", true);
+    let (mut window, _) = connect_window_with_approvals(&env, png(32, 24));
+    let connected = window.request("connections/connect", json!({"app": "t3code"}));
+    assert_eq!(connected["result"]["connected"], true, "{connected}");
+
+    // Capture two screenshots from Firefox, and add a 1Password desk item.
+    let shot1 = desk_id(
+        sunday.call_raw("capture_window", json!({}), &mut no_questions)["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    );
+    let shot2 = desk_id(
+        sunday.call_raw("capture_window", json!({}), &mut no_questions)["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    );
+    let secret = window.request(
+        "desk/add",
+        json!({"kind": "text", "text": "secret", "source": {"app": "1Password", "key": "1password"}}),
+    )["result"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 1Password is never-captured: start_task refuses immediately without asking.
+    let (refused_pw, _error) = sunday.call(
+        "start_task",
+        json!({"to": "t3code", "prompt": "Check this", "items": [secret]}),
+        &mut no_questions,
+    );
+    assert!(refused_pw.contains("never-capture list"), "{refused_pw}");
+    assert!(window.unanswered().is_empty());
+
+    // Grant an Always tasks/* permission for Firefox -> T3 Code, then put
+    // Firefox on the never-capture list: start_task must still refuse!
+    let (started, error) = answering(
+        &mut window,
+        "Start a task in T3 Code?",
+        json!({"allowed": true, "choice": "always"}),
+        || {
+            sunday.call(
+                "start_task",
+                json!({"to": "t3code", "prompt": "Fix it", "items": [shot1], "project": "openagora", "title": "Fix"}),
+                &mut no_questions,
+            )
+        },
+    );
+    assert!(!error, "{started}");
+
+    env.ok(&["never", "add", "Firefox", "--app", "firefox"]);
+    let (refused_ff, _error) = sunday.call(
+        "start_task",
+        json!({"to": "t3code", "prompt": "Fix again", "items": [shot2]}),
+        &mut no_questions,
+    );
+    assert!(refused_ff.contains("never-capture list"), "{refused_ff}");
+    assert!(window.unanswered().is_empty());
+}

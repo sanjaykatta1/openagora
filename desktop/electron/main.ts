@@ -12,11 +12,12 @@ import { registerUpdater } from "./updater";
 import { commandDirectories, launchAgent } from "./agent-launcher";
 import { EngineLink, parseBackground, type BackgroundState, type ConfirmAnswer, type ConfirmRequest, type Picture } from "./engine-link";
 import { capture, mayCapture, screenAccess } from "./capture";
+import { appMenuTemplate, pagePermission } from "./lockdown";
 import { readDesktopSettings, saveDesktopSettings, type DesktopSettings } from "./desktop-settings";
 import { TRAY_ICON } from "./tray-icon";
 import { windowIcon } from "./app-icon";
 import { launchAtLogin, refreshLaunchAtLogin, setLaunchAtLogin, startedAtLogin } from "./login-item";
-import { bringBack, closeTab, configureTabs, coverTabs, describeTabs, focusedPopout, mainClosed, openTab, placeTab, poppedTabs, popouts, popOut, reloadTab, showPopout, shownInMain, tabText } from "./tabs";
+import { bringBack, closeTab, configureTabs, coverTabs, describeTabs, focusedPopout, isCovered, mainClosed, openTab, placeTab, poppedTabs, popouts, popOut, reloadTab, showPopout, shownInMain, tabText } from "./tabs";
 
 const EXE = process.platform === "win32" ? "openagora.exe" : "openagora";
 const LOCAL_URL = /^http:\/\/(127\.0\.0\.1|localhost):\d+(\/|$)/;
@@ -170,17 +171,27 @@ function showMain(): void {
  *  panel while it's open): the user's choice there is the permission. */
 async function askInWindow(request: ConfirmRequest): Promise<ConfirmAnswer> {
   const window = panelWin && !panelWin.isDestroyed() && panelWin.isVisible() ? panelWin : await mainWindow();
+  if (window.isDestroyed()) return { allowed: false };
   if (window.isMinimized()) window.restore();
   window.show();
   window.focus();
   return new Promise((resolve) => {
+    let settled = false;
+    const isPanel = window === panelWin;
+    const onDismiss = () => finish({ allowed: false });
     const timer = setTimeout(() => finish({ allowed: false }), CONFIRM_TIMEOUT_MS);
     const finish = (answer: ConfirmAnswer) => {
+      if (settled) return;
+      settled = true;
       clearTimeout(timer);
+      window.removeListener("closed", onDismiss);
+      if (isPanel) window.removeListener("hide", onDismiss);
       pendingConfirms.delete(request.id);
       if (!window.isDestroyed()) window.webContents.send("confirm-done", request.id);
       resolve(answer);
     };
+    window.on("closed", onDismiss);
+    if (isPanel) window.on("hide", onDismiss);
     pendingConfirms.set(request.id, { window, request, finish });
     window.webContents.send("confirm-ask", request);
   });
@@ -841,6 +852,34 @@ function registerIpc(): void {
     if (await daemonSupports("memory/off")) return link!.request("memory/off", {}, 60_000);
     return runEngine(["sunday", "memory", "off", "--yes"]);
   });
+  async function rescanSundayPlugins(): Promise<void> {
+    let status: unknown = null;
+    if (await daemonSupports("sunday/status")) {
+      status = await link!.request("sunday/status", {}, 5_000).catch(() => null);
+    } else {
+      const r = await runEngine(["sunday", "status", "--json"]);
+      if (r.ok) {
+        try { status = JSON.parse(r.stdout); } catch { /* ignore */ }
+      }
+    }
+    const s = status && typeof status === "object" ? status as Record<string, unknown> : null;
+    if (!s || s.dashboard !== "running") return;
+    const url = s.url;
+    const profile = s.profile;
+    if (typeof url !== "string" || !LOCAL_URL.test(url) || typeof profile !== "string" || !VALID_ID.test(profile)) {
+      return;
+    }
+    const endpoint = new URL("/api/dashboard/plugins/rescan", url);
+    endpoint.searchParams.set("profile", profile);
+    await fetch(endpoint, { signal: AbortSignal.timeout(2000) }).catch(() => {});
+  }
+  handle("memory-wiki", async (_e, on: unknown) => {
+    if (typeof on !== "boolean") throw new Error("invalid choice");
+    const result = await runEngine(["sunday", "memory", "wiki", on ? "on" : "off", "--yes"]);
+    if (result.ok) await rescanSundayPlugins();
+    return result;
+  });
+  handle("sunday-rescan-plugins", () => rescanSundayPlugins());
   handle("memory-digest", async (_e, on: unknown) => {
     if (typeof on !== "boolean") throw new Error("invalid choice");
     if (await daemonSupports("memory/digest")) return link!.request("memory/digest", { on }, 60_000);
@@ -1002,14 +1041,16 @@ function createWindow(): BrowserWindow {
 // No page in OpenAgora (its own, apps' tabs, Sunday's chat) gets the camera,
 // the microphone or the screen: OpenAgora captures windows only for the
 // engine, after the user allowed it, through its own hidden capture page.
-// Everything else stays as Electron has it.
+// Other permissions follow pagePermission: only what an app needs to work.
 const MEDIA_PERMISSIONS = new Set(["media", "display-capture"]);
 
 function lockDown(ses: Electron.Session): void {
   ses.setPermissionRequestHandler((contents, permission, callback, details) =>
-    callback(!MEDIA_PERMISSIONS.has(permission) || mayCapture(contents, details.requestingUrl)));
+    callback(MEDIA_PERMISSIONS.has(permission)
+      ? mayCapture(contents, details.requestingUrl)
+      : pagePermission(permission, "externalURL" in details ? details.externalURL : undefined)));
   ses.setPermissionCheckHandler((contents, permission, _origin, details) =>
-    !MEDIA_PERMISSIONS.has(permission) || mayCapture(contents, details.requestingUrl));
+    MEDIA_PERMISSIONS.has(permission) ? mayCapture(contents, details.requestingUrl) : pagePermission(permission));
 }
 app.on("session-created", lockDown);
 
@@ -1028,6 +1069,28 @@ app.on("web-contents-created", (_event, contents) => {
       if (LOCAL_URL.test(url)) return;
       event.preventDefault();
       if (url.startsWith("https://")) void shell.openExternal(url);
+    });
+    contents.on("before-input-event", (event, input) => {
+      if (input.type !== "keyDown" || input.key !== "Escape" || input.isAutoRepeat) return;
+      if (input.shift || input.control || input.alt || input.meta) return;
+      const hostContents = contents.hostWebContents;
+      if (!hostContents) return;
+      const hostWindow = BrowserWindow.fromWebContents(hostContents);
+      if (!hostWindow || hostWindow.isDestroyed()) return;
+      for (const pending of pendingConfirms.values()) {
+        if (pending.window === hostWindow) {
+          event.preventDefault();
+          pending.finish({ allowed: false });
+          return;
+        }
+      }
+      if (hostWindow === panelWin) {
+        event.preventDefault();
+        hidePanel();
+      } else if (hostWindow === mainWin && isCovered()) {
+        event.preventDefault();
+        mainWin.webContents.send("dialog-escape");
+      }
     });
   }
   contents.setWindowOpenHandler(({ url }) => {
@@ -1051,6 +1114,8 @@ if (!app.requestSingleInstanceLock()) {
       website: "https://github.com/sanjaykatta1/openagora",
     });
     lockDown(session.defaultSession);
+    const menu = appMenuTemplate(process.platform, app.isPackaged);
+    Menu.setApplicationMenu(menu ? Menu.buildFromTemplate(menu) : null);
     settings = readDesktopSettings(app.getPath("userData"));
     configureTabs({
       main: () => (mainWin && !mainWin.isDestroyed() ? mainWin : null),
@@ -1058,7 +1123,10 @@ if (!app.requestSingleInstanceLock()) {
       changed: reportWindows,
     });
     registerIpc();
-    registerUpdater();
+    registerUpdater({
+      handle,
+      windows: () => [mainWin, panelWin].filter((w): w is BrowserWindow => !!w && !w.isDestroyed()),
+    });
     link = startEngineLink();
     registerShortcut(settings.shortcut);
     updateTray();

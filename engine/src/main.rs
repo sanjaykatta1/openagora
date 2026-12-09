@@ -401,6 +401,16 @@ enum MemoryCmd {
         #[arg(short, long)]
         yes: bool,
     },
+    /// Enable or disable Memory Wiki (`hermes-memory-wiki`) in Sunday's
+    /// dashboard: compiled subject pages, daily logs, and MEMORY.md / USER.md
+    /// from local history with zero extra LLM calls (asks first).
+    Wiki {
+        #[arg(value_parser = ["on", "off"])]
+        state: String,
+        /// Don't ask for confirmation.
+        #[arg(short, long)]
+        yes: bool,
+    },
     /// Keep Sunday's memory up to date with your coding sessions: every two
     /// hours, while OpenAgora runs, Sunday reads what changed and saves what's
     /// worth remembering (asks first).
@@ -678,7 +688,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                 SundayCmd::Memory { action } => {
                     match action.unwrap_or(MemoryCmd::Status { json: false }) {
                         MemoryCmd::Status { json } => {
-                            let status = memory::status(&engine, m)?;
+                            let status = memory::status(&engine, &catalog, m)?;
                             if json {
                                 println!("{}", serde_json::to_string_pretty(&status)?);
                             } else {
@@ -725,8 +735,51 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                             audit::record(&engine.paths, &entry)?;
                             println!("Sunday uses Hermes's built-in memory only.");
                         }
+                        MemoryCmd::Wiki { state, yes } => {
+                            let status = memory::status(&engine, &catalog, m)?;
+                            let enabling = state == "on";
+                            let question = if enabling {
+                                format!(
+                                    "Enable Memory Wiki for Sunday? Shows auto-compiled subject pages, daily logs from Sunday's session history, and persistent memory in Sunday's dashboard with zero extra LLM calls. OpenAgora runs Hermes's own command for the sunday profile only:\n  {}\nIf Sunday's dashboard is already running, restart Sunday if backend plugin routes don't load.",
+                                    status.wiki.enable_commands.join("\n  ")
+                                )
+                            } else {
+                                format!(
+                                    "Disable Memory Wiki for Sunday? OpenAgora runs Hermes's own command for the sunday profile only:\n  {}\nSunday's sessions and memory files stay in Sunday's profile; restart Sunday if you also want backend plugin routes unloaded.",
+                                    status.wiki.disable_commands.join("\n  ")
+                                )
+                            };
+                            if !confirm(&question, yes)? {
+                                println!("Nothing was changed.");
+                                return Ok(());
+                            }
+                            let mut entry = audit::Entry::new("user", "memory_wiki", &state);
+                            entry.decision = "confirmed".into();
+                            entry.via = Some("command line".into());
+                            let done = if enabling {
+                                memory::wiki_on(&engine, m)
+                            } else {
+                                memory::wiki_off(&engine, m)
+                            };
+                            entry.outcome = match &done {
+                                Ok(()) => "ok".into(),
+                                Err(e) => format!("failed: {e:#}"),
+                            };
+                            audit::record(&engine.paths, &entry)?;
+                            done?;
+                            if enabling {
+                                println!(
+                                    "Memory Wiki is enabled for Sunday. Open {} in Sunday's dashboard to view it (restart Sunday if the dashboard was already running and API routes don't appear).",
+                                    status.wiki.route
+                                );
+                            } else {
+                                println!(
+                                    "Memory Wiki is disabled for Sunday (restart Sunday if the dashboard was already running to unload backend plugin routes)."
+                                );
+                            }
+                        }
                         MemoryCmd::Digest { state, yes } if state == "on" => {
-                            let agents = memory::readable_agents();
+                            let agents = memory::readable_agents(&engine, &catalog);
                             let names: Vec<&str> = agents.iter().map(|(_, n)| n.as_str()).collect();
                             let question = format!(
                                 "Keep Sunday's memory up to date with your coding sessions? Every two hours while OpenAgora runs, if a session changed, Sunday reads your sessions{} and saves what's worth remembering: decisions, conventions, open problems (with Hermes's one-shot mode, `hermes -p sunday -z …`, and only memory and OpenAgora's tools). Sunday may then always read those sessions; what it reads goes to the model provider it uses, and each run costs one turn.",
@@ -977,7 +1030,9 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                     }
                 }
                 SessionsCmd::Allow { agent } => {
-                    let Some((id, name)) = memory::readable_agents()
+                    let catalog = load_catalog(&cli.catalog)?;
+                    let engine = Engine::new()?;
+                    let Some((id, name)) = memory::readable_agents(&engine, &catalog)
                         .into_iter()
                         .find(|(id, _)| *id == agent)
                     else {
@@ -1594,7 +1649,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                         Some(other) => {
                             anyhow::bail!("{other:?} isn't a coding agent (see openagora agents)")
                         }
-                        None => ("sunday".to_string(), broker::IMAGES),
+                        None => ("sunday".to_string(), broker::ANY),
                     };
                     broker::grant(
                         &paths,
@@ -1906,6 +1961,19 @@ fn print_memory(status: &memory::Status) {
         }
     );
     println!(
+        "Memory Wiki: {}",
+        if status.wiki.enabled {
+            format!(
+                "on ({} in Sunday's dashboard; openagora sunday memory wiki off)",
+                status.wiki.route
+            )
+        } else if status.wiki.installed {
+            "installed, disabled (openagora sunday memory wiki on)".to_string()
+        } else {
+            "off (openagora sunday memory wiki on)".to_string()
+        }
+    );
+    println!(
         "Digest: {}",
         if status.digest {
             format!(
@@ -1943,6 +2011,12 @@ fn print_memory(status: &memory::Status) {
 fn print_sunday(s: &serde_json::Value) {
     let text = |v: &serde_json::Value| v.as_str().unwrap_or("unknown").to_string();
     match s["hermes"].as_str() {
+        Some(path) if s["version_ok"] == false => println!(
+            "Hermes:    {path} (version {}, Sunday needs {} or later; run `openagora update {}`)",
+            text(&s["version"]),
+            text(&s["min_version"]),
+            text(&s["id"]),
+        ),
         Some(path) => println!(
             "Hermes:    {path} (version {}, Sunday needs {} or later)",
             text(&s["version"]),

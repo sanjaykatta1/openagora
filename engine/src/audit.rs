@@ -3,16 +3,12 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::sync::Mutex;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::paths::Paths;
 use crate::state;
-
-/// Keeps lines from interleaving within this process.
-static WRITE: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Entry {
@@ -54,7 +50,7 @@ pub fn file(paths: &Paths) -> std::path::PathBuf {
 
 pub fn record(paths: &Paths, entry: &Entry) -> Result<()> {
     let path = file(paths);
-    let _guard = WRITE.lock().unwrap();
+    let _guard = state::lock(&path.with_extension("jsonl.lock"))?;
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }

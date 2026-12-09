@@ -58,10 +58,12 @@ Otherwise create a new bot for Sunday later, in **Settings → Sunday → Channe
 main Hermes either way, so you don't sign in again. OpenAgora never sees, asks for
 or stores credentials.
 
-**Minimum Hermes version: 0.21.3** (release `v2026.9.14`). It is the first
-release whose profile clones leave messaging bots behind by default, and it has
-the per-profile dashboard (`hermes dashboard --isolated`) and every dashboard page
-Settings opens.
+**Minimum Hermes version: 0.21.3** (release `v2026.9.14`; tested through
+`v1.0.0` "Olympus"). OpenAgora refreshes `hermes --version` when the `hermes`
+binary changes (falling back to the cached version on transient probe errors).
+`0.21.3` is the first release whose profile clones leave messaging bots behind by
+default, and it has the per-profile dashboard (`hermes dashboard --isolated`) and
+every dashboard page Settings opens.
 
 From the command line, the same steps are `openagora install hermes`,
 `openagora sunday setup [--fresh | --clone [--clone-channels]]` and
@@ -355,6 +357,20 @@ Sunday's profile, with no account, network or model calls. OpenAgora shows you
 Hermes's own commands first, and runs them for Sunday's profile only. It needs
 Hermes 0.21.5 or later. **Turn off** goes back to built-in memory; Holographic's
 facts stay, for when you turn it on again.
+
+**Memory Wiki.** Turn on **Memory Wiki** in **Settings → Memory** (or
+`openagora sunday memory wiki on`) to install and enable Hermes's official
+`hermes-memory-wiki` plugin for Sunday's profile (`hermes -p sunday plugins
+install hermes-memory-wiki --enable --yes-deps`, or `hermes -p sunday plugins
+enable memory-wiki` if already installed). It needs Hermes 0.21.6 or later.
+Once enabled, click **Open** to open Sunday's `/memory-wiki` dashboard tab
+directly: it compiles subject pages, daily logs from Sunday's local `state.db`,
+and a read-only audit view of `MEMORY.md` and `USER.md` with zero extra LLM
+calls. OpenAgora asks Sunday's running dashboard to rescan plugins when toggled
+on or off, and if backend plugin routes don't appear immediately (or remain
+mounted after disabling), restart Sunday (`Stop` then `Start`). Disabling runs
+`hermes -p sunday plugins disable memory-wiki` and keeps your data in Sunday's
+profile.
 
 **Keeping Sunday's memory up to date (optional).** Turn on the **digest** in
 Settings → Memory (or `openagora sunday memory digest on`): every two hours

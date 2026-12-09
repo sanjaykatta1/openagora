@@ -21,7 +21,7 @@ const WHAT: Record<string, string> = {
   agent_setup: "set up a coding agent", agent_remove: "remove from a coding agent",
   sessions_read: "read coding sessions", allow_sessions: "let Sunday read sessions", revoke_sessions: "take back reading sessions",
   agent_hook: "add OpenAgora's hook to a coding agent",
-  memory_provider: "change Sunday's memory", memory_digest: "memory digest", background: "background mode",
+  memory_provider: "change Sunday's memory", memory_wiki: "Memory Wiki", memory_digest: "memory digest", background: "background mode",
 };
 
 const DECISION: Record<string, string> = {

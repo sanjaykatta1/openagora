@@ -68,6 +68,7 @@ export const SundayHome = memo(function SundayHome(props: {
   chosen: boolean;
   decided: boolean;
   busy?: string;
+  progress?: string[];
   onChoose: () => void;
   onDecline: () => void;
   onInstall: () => void;
@@ -107,7 +108,15 @@ export const SundayHome = memo(function SundayHome(props: {
       ? <p className="muted">Not available on {osName(bridge.platform)}</p>
       : primary("Install Hermes", props.onInstall, !listing);
   } else if (stage === "update") {
-    body = primary("Update Hermes", props.onUpdate);
+    body = <>
+      <p className="muted" role="status">
+        {status?.version
+          ? `Hermes ${status.version} is installed; Sunday needs ${status.min_version} or later. Updates run `
+          : `Sunday needs Hermes ${status?.min_version ?? "0.21.3"} or later. Updates run `}
+        <code>hermes update</code>.
+      </p>
+      {primary("Update Hermes", props.onUpdate)}
+    </>;
   } else if (stage === "choose") {
     body = <>
       <fieldset className="choices" disabled={!!busy}>
@@ -134,6 +143,7 @@ export const SundayHome = memo(function SundayHome(props: {
       <h1>Sunday</h1>
       <p className="muted">Hermes Agent by Nous Research</p>
       <div className="home-body">{body}</div>
+      {props.progress && props.progress.length > 0 && <pre className="code log">{props.progress.join("\n")}</pre>}
       {props.error && <p className="notice error" role="alert">
         {props.error} <button className="link" disabled={!!busy} onClick={() => { autoSetup.current = false; props.onRetry(); }}>Try again</button>
       </p>}
@@ -170,22 +180,37 @@ export function ConnectDialog(props: { onCancel: () => void; onConnect: () => vo
 interface WebviewElement extends HTMLElement {
   reload(): void;
   loadURL(url: string): Promise<void>;
+  getURL(): string;
 }
 
 /** Hermes's dashboard for Sunday's profile. */
-export const SundayDashboard = memo(function SundayDashboard(props: { status: SundayStatus; visible: boolean; route: string; busy?: string; onConnect: () => void }) {
+export const SundayDashboard = memo(function SundayDashboard(props: { status: SundayStatus; visible: boolean; route: string; routeSeq?: number; busy?: string; onConnect: () => void }) {
   const { status } = props;
   const ref = useRef<WebviewElement | null>(null);
   const [src] = useState(() => dashboardUrl(status.url!, props.route, status.profile));
   const shown = useRef(src);
+  const seqRef = useRef(props.routeSeq ?? 0);
+  const ready = useRef(false);
+  const pendingUrl = useRef<string | null>(null);
   const [failure, setFailure] = useState<string | null>(null);
 
   useEffect(() => {
     const target = dashboardUrl(status.url!, props.route, status.profile);
-    if (target === shown.current) return;
+    const seq = props.routeSeq ?? 0;
+    const seqChanged = seq !== seqRef.current;
+    seqRef.current = seq;
+    if (target === shown.current && !seqChanged) {
+      pendingUrl.current = null;
+      return;
+    }
+    if (!ready.current || !ref.current) {
+      pendingUrl.current = target;
+      return;
+    }
+    pendingUrl.current = null;
     shown.current = target;
-    void ref.current?.loadURL(target).catch(() => {});
-  }, [props.route, status.url, status.profile]);
+    void ref.current.loadURL(target).catch(() => {});
+  }, [props.route, props.routeSeq, status.url, status.profile]);
 
   useEffect(() => {
     const view = ref.current;
@@ -195,9 +220,37 @@ export const SundayDashboard = memo(function SundayDashboard(props: { status: Su
       if (isMainFrame && errorCode !== -3) setFailure(errorDescription || `error ${errorCode}`);
     };
     const loaded = () => setFailure(null);
+    const navigated = (event: Event) => {
+      const e = event as Event & { url?: string; isMainFrame?: boolean };
+      if (e.isMainFrame !== false && typeof e.url === "string" && e.url) {
+        shown.current = e.url;
+      }
+    };
+    const domReady = () => {
+      ready.current = true;
+      const queued = pendingUrl.current;
+      if (queued && queued !== shown.current) {
+        pendingUrl.current = null;
+        shown.current = queued;
+        void view.loadURL(queued).catch(() => {});
+        return;
+      }
+      pendingUrl.current = null;
+      try {
+        const current = view.getURL();
+        if (current) shown.current = current;
+      } catch {}
+    };
+    view.addEventListener("dom-ready", domReady);
+    view.addEventListener("did-navigate", navigated);
+    view.addEventListener("did-navigate-in-page", navigated);
     view.addEventListener("did-fail-load", failed);
     view.addEventListener("did-finish-load", loaded);
     return () => {
+      ready.current = false;
+      view.removeEventListener("dom-ready", domReady);
+      view.removeEventListener("did-navigate", navigated);
+      view.removeEventListener("did-navigate-in-page", navigated);
       view.removeEventListener("did-fail-load", failed);
       view.removeEventListener("did-finish-load", loaded);
     };

@@ -1,7 +1,7 @@
 // Cmd+K / Ctrl+K command palette: fast keyboard switcher for All Projects,
 // pinned/discovered projects, open/installed apps, Split View, and actions.
 import { useEffect, useMemo, useRef, useState } from "react";
-import type { App as Listing, ProjectInfo } from "./api";
+import { bridge, type App as Listing, type ProjectInfo, type ProjectSearchResults } from "./api";
 import { CoversTabs } from "./Covers";
 
 export interface PaletteCommand {
@@ -43,8 +43,10 @@ export function CommandPalette(props: {
 
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const searchGenRef = useRef(0);
   const [query, setQuery] = useState("");
   const [selected, setSelected] = useState(0);
+  const [searchResults, setSearchResults] = useState<ProjectSearchResults | null>(null);
 
   useEffect(() => {
     const el = dialogRef.current;
@@ -52,12 +54,33 @@ export function CommandPalette(props: {
     if (open) {
       setQuery("");
       setSelected(0);
+      setSearchResults(null);
       if (!el.open) el.showModal();
       setTimeout(() => inputRef.current?.focus(), 0);
     } else if (el.open) {
       el.close();
     }
   }, [open]);
+
+  // Live FTS5 search across sessions & commits as the user types in Cmd+K.
+  useEffect(() => {
+    const q = query.trim();
+    if (!open || !bridge?.projects?.search || q.length < 2 || q.startsWith("-")) {
+      setSearchResults(null);
+      return;
+    }
+    const gen = ++searchGenRef.current;
+    const timer = setTimeout(() => {
+      void bridge!.projects.search(q, undefined, 6)
+        .then((res) => {
+          if (gen === searchGenRef.current) setSearchResults(res?.results ?? null);
+        })
+        .catch(() => {
+          if (gen === searchGenRef.current) setSearchResults(null);
+        });
+    }, 100);
+    return () => clearTimeout(timer);
+  }, [open, query]);
 
   const commands = useMemo<PaletteCommand[]>(() => {
     const out: PaletteCommand[] = [
@@ -138,17 +161,46 @@ export function CommandPalette(props: {
     return out;
   }, [apps, onAddProject, onOpenAppTab, onOpenDashboard, onOpenSettings, onSelectProject, onToggleSplit, openTabs, projects, splitTabId]);
 
+  const searchCommands = useMemo<PaletteCommand[]>(() => {
+    if (!searchResults) return [];
+    const findProj = (root: string, name: string) =>
+      projects.find((p) => p.root === root || p.name === name) ?? null;
+    const hits: PaletteCommand[] = [];
+    for (const s of searchResults.sessions) {
+      const targetProj = findProj(s.canonical_root, s.project_name);
+      hits.push({
+        id: `search-sess-${s.agent}-${s.session_id}`,
+        section: "Sessions",
+        label: s.title || `${s.agent} · ${s.session_id}`,
+        detail: [s.project_name, s.branch, s.snippet.replace(/\[|\]/g, "")].filter(Boolean).join(" · "),
+        run: () => onSelectProject(targetProj),
+      });
+    }
+    for (const c of searchResults.commits) {
+      const targetProj = findProj(c.canonical_root, c.project_name);
+      hits.push({
+        id: `search-commit-${c.sha}`,
+        section: "Commits",
+        label: c.subject,
+        detail: `${c.project_name} · ${c.sha.slice(0, 7)}`,
+        run: () => onSelectProject(targetProj),
+      });
+    }
+    return hits.slice(0, 8);
+  }, [onSelectProject, projects, searchResults]);
+
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     if (!q) return commands.slice(0, 14);
-    return commands
+    const matchedLocal = commands
       .filter((c) =>
         c.label.toLowerCase().includes(q)
         || (c.detail ?? "").toLowerCase().includes(q)
         || c.section.toLowerCase().includes(q),
       )
-      .slice(0, 14);
-  }, [commands, query]);
+      .slice(0, 10);
+    return [...matchedLocal, ...searchCommands].slice(0, 16);
+  }, [commands, query, searchCommands]);
 
   useEffect(() => {
     setSelected(0);
@@ -180,7 +232,7 @@ export function CommandPalette(props: {
           ref={inputRef}
           type="search"
           className="palette-input"
-          placeholder="Jump to project, app, split view, or Hermes page…"
+          placeholder="Jump to project, session, commit, app, or command…"
           value={query}
           aria-label="Search commands"
           onChange={(e) => setQuery(e.target.value)}

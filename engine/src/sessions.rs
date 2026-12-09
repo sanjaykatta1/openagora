@@ -1934,119 +1934,206 @@ impl Reader for T3Offline {
     }
 }
 
-/// Collect indexed sessions for `sessions.db` whose source `(mtime, size)` changed.
+/// Results of scanning permitted session sources for incremental indexing.
+pub struct CollectedSessions {
+    pub changed: Vec<IndexedSession>,
+    pub active_paths: HashSet<String>,
+}
+
+/// Fingerprint SQLite DB including active `-wal` and `-shm` sidecar files so
+/// ongoing WAL writes invalidate incremental index caches.
+fn db_meta_with_wal(db: &Path) -> (u64, u64) {
+    let wal = PathBuf::from(format!("{}-wal", db.display()));
+    let shm = PathBuf::from(format!("{}-shm", db.display()));
+    let (m0, s0) = file_meta(db);
+    let (m1, s1) = file_meta(&wal);
+    let (m2, s2) = file_meta(&shm);
+    let mtime = m0.max(m1).max(m2);
+    let size = s0
+        .wrapping_add(s1.wrapping_mul(1_315_423_911))
+        .wrapping_add(m1.wrapping_mul(2_654_435_761))
+        .wrapping_add(s2);
+    (mtime, size)
+}
+
+/// Collect indexed sessions for `sessions.db` whose agent is permitted in
+/// `allowed_agents` and whose source `(mtime, size)` changed.
 /// `should_read(source_key, path, mtime, size)` is checked before reading/decompressing.
-pub fn collect_changed_indexed_sessions<F>(home: &Path, should_read: F) -> Vec<IndexedSession>
+pub fn collect_changed_indexed_sessions<F>(
+    home: &Path,
+    allowed_agents: &HashSet<String>,
+    should_read: F,
+) -> CollectedSessions
 where
     F: Fn(&str, &str, u64, u64) -> bool,
 {
-    let mut out = Vec::new();
+    let mut changed = Vec::new();
+    let mut active_paths = HashSet::new();
 
     // Claude Code files.
-    let claude_dir = home_dir_or(home, "CLAUDE_CONFIG_DIR", ".claude").join("projects");
-    if claude_dir.is_dir() {
-        let reader = Claude {
-            projects: claude_dir,
-        };
-        for path in reader.files() {
-            let (mtime, size) = file_meta(&path);
-            let stem = path
-                .file_stem()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            let key = format!("claude-code:{stem}");
-            let path_str = path.to_string_lossy().into_owned();
-            if !should_read(&key, &path_str, mtime, size) {
-                continue;
-            }
-            if let Ok(item) = reader.read_indexed(&path) {
-                if !item.session.turns.is_empty() {
-                    out.push(item);
+    if allowed_agents.contains("claude-code") {
+        let claude_dir = home_dir_or(home, "CLAUDE_CONFIG_DIR", ".claude").join("projects");
+        if claude_dir.is_dir() {
+            let reader = Claude {
+                projects: claude_dir,
+            };
+            for path in reader.files() {
+                let (mtime, size) = file_meta(&path);
+                let stem = path
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let key = format!("claude-code:{stem}");
+                let path_str = path.to_string_lossy().into_owned();
+                active_paths.insert(path_str.clone());
+                if !should_read(&key, &path_str, mtime, size) {
+                    continue;
+                }
+                if let Ok(item) = reader.read_indexed(&path) {
+                    if !item.session.turns.is_empty() {
+                        changed.push(item);
+                    }
                 }
             }
         }
     }
 
     // Codex files (.jsonl and .jsonl.zst across sessions + archived_sessions).
-    let codex_dir = home_dir_or(home, "CODEX_HOME", ".codex");
-    if codex_dir.join("sessions").is_dir() || codex_dir.join("archived_sessions").is_dir() {
-        let reader = Codex { home: codex_dir };
-        let files = reader.files();
-        let mut lazy_titles: Option<HashMap<String, String>> = None;
-        for path in files {
-            let (mtime, size) = file_meta(&path);
-            let path_str = path.to_string_lossy().into_owned();
-            let key_hint = format!("codex-file:{}", codex_stem(&path));
-            if !should_read(&key_hint, &path_str, mtime, size) {
-                continue;
-            }
-            let titles = lazy_titles.get_or_insert_with(|| reader.titles());
-            if let Ok(mut item) = reader.read_indexed(&path, titles) {
-                if !item.session.turns.is_empty() {
-                    // Use path-keyed incremental check consistently across incremental re-runs.
-                    item.source_key = format!("codex:{}", item.session.id);
-                    out.push(item);
+    if allowed_agents.contains("codex") {
+        let codex_dir = home_dir_or(home, "CODEX_HOME", ".codex");
+        if codex_dir.join("sessions").is_dir() || codex_dir.join("archived_sessions").is_dir() {
+            let reader = Codex { home: codex_dir };
+            let files = reader.files();
+            let mut lazy_titles: Option<HashMap<String, String>> = None;
+            for path in files {
+                let (mtime, size) = file_meta(&path);
+                let path_str = path.to_string_lossy().into_owned();
+                let key_hint = format!("codex-file:{}", codex_stem(&path));
+                active_paths.insert(path_str.clone());
+                if !should_read(&key_hint, &path_str, mtime, size) {
+                    continue;
+                }
+                let titles = lazy_titles.get_or_insert_with(|| reader.titles());
+                if let Ok(mut item) = reader.read_indexed(&path, titles) {
+                    if !item.session.turns.is_empty() {
+                        item.source_key = format!("codex:{}", item.session.id);
+                        changed.push(item);
+                    }
                 }
             }
         }
     }
 
     // Gemini CLI files.
-    let gemini_tmp = crate::agents::gemini_dir(home).join("tmp");
-    if gemini_tmp.is_dir() {
-        let reader = Gemini {
-            tmp: gemini_tmp,
-            home: home.to_path_buf(),
-        };
-        let files = reader.files();
-        let mut lazy_slugs = None;
-        let mut lazy_hashes = None;
-        for path in files {
-            let (mtime, size) = file_meta(&path);
-            let stem = path
-                .file_stem()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            let key_hint = format!("gemini-cli:{stem}");
-            let path_str = path.to_string_lossy().into_owned();
-            if !should_read(&key_hint, &path_str, mtime, size) {
-                continue;
-            }
-            let slug_map = lazy_slugs.get_or_insert_with(|| gemini_projects_map(home));
-            let hash_roots = lazy_hashes.get_or_insert_with(|| collect_gemini_hash_roots(home));
-            if let Ok(item) = reader.read_indexed(&path, slug_map, hash_roots) {
-                if !item.session.turns.is_empty() {
-                    out.push(item);
+    if allowed_agents.contains("gemini-cli") {
+        let gemini_tmp = crate::agents::gemini_dir(home).join("tmp");
+        if gemini_tmp.is_dir() {
+            let reader = Gemini {
+                tmp: gemini_tmp,
+                home: home.to_path_buf(),
+            };
+            let files = reader.files();
+            let mut lazy_slugs = None;
+            let mut lazy_hashes = None;
+            for path in files {
+                let (mtime, size) = file_meta(&path);
+                let stem = path
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let key_hint = format!("gemini-cli:{stem}");
+                let path_str = path.to_string_lossy().into_owned();
+                active_paths.insert(path_str.clone());
+                if !should_read(&key_hint, &path_str, mtime, size) {
+                    continue;
+                }
+                let slug_map = lazy_slugs.get_or_insert_with(|| gemini_projects_map(home));
+                let hash_roots = lazy_hashes.get_or_insert_with(|| collect_gemini_hash_roots(home));
+                if let Ok(item) = reader.read_indexed(&path, slug_map, hash_roots) {
+                    if !item.session.turns.is_empty() {
+                        changed.push(item);
+                    }
                 }
             }
         }
     }
 
-    // OpenCode DB (skip whole SQLite query if db mtime + size unchanged).
-    let opencode = opencode_db(home);
-    if opencode.is_file() {
-        let (mtime, size) = file_meta(&opencode);
-        let path_str = opencode.to_string_lossy().into_owned();
-        if should_read("db:opencode", &path_str, mtime, size) {
-            if let Ok(items) = (OpenCode { db: opencode }).read_all_indexed() {
-                out.extend(items);
+    // OpenCode DB + WAL sidecars (skip SQLite query if db + wal unchanged).
+    if allowed_agents.contains("opencode") {
+        let opencode = opencode_db(home);
+        if opencode.is_file() {
+            let (mtime, size) = db_meta_with_wal(&opencode);
+            let path_str = opencode.to_string_lossy().into_owned();
+            active_paths.insert(path_str.clone());
+            if should_read("db:opencode", &path_str, mtime, size) {
+                if let Ok(items) = (OpenCode { db: opencode }).read_all_indexed() {
+                    for mut item in items {
+                        item.source_mtime = mtime;
+                        item.source_size = size;
+                        changed.push(item);
+                    }
+                }
             }
         }
     }
 
-    // T3 Code SQLite DB (skip whole SQLite query if db mtime + size unchanged).
-    let t3_db = crate::t3::offline_db(home);
-    if t3_db.is_file() {
-        let (mtime, size) = file_meta(&t3_db);
-        let path_str = t3_db.to_string_lossy().into_owned();
-        if should_read("db:t3code", &path_str, mtime, size) {
-            if let Ok(items) = crate::t3::offline_indexed_sessions(&t3_db) {
-                out.extend(items);
+    // T3 Code SQLite DB + WAL sidecars (skip SQLite query if db + wal unchanged).
+    if allowed_agents.contains("t3code") {
+        let t3_db = crate::t3::offline_db(home);
+        if t3_db.is_file() {
+            let (mtime, size) = db_meta_with_wal(&t3_db);
+            let path_str = t3_db.to_string_lossy().into_owned();
+            active_paths.insert(path_str.clone());
+            if should_read("db:t3code", &path_str, mtime, size) {
+                if let Ok(items) = crate::t3::offline_indexed_sessions(&t3_db) {
+                    for mut item in items {
+                        item.source_mtime = mtime;
+                        item.source_size = size;
+                        changed.push(item);
+                    }
+                }
             }
         }
     }
 
-    out
+    CollectedSessions {
+        changed,
+        active_paths,
+    }
+}
+
+/// Check which coding agents currently have session records under `home` without
+/// copying transcripts.
+pub fn agents_present_on_disk(home: &Path) -> Vec<(&'static str, &'static str)> {
+    let mut found = Vec::new();
+    let claude = home_dir_or(home, "CLAUDE_CONFIG_DIR", ".claude").join("projects");
+    if claude.is_dir() && !(Claude { projects: claude }).files().is_empty() {
+        found.push(("claude-code", "Claude Code"));
+    }
+    let codex = home_dir_or(home, "CODEX_HOME", ".codex");
+    if (codex.join("sessions").is_dir() || codex.join("archived_sessions").is_dir())
+        && !(Codex { home: codex }).files().is_empty()
+    {
+        found.push(("codex", "Codex"));
+    }
+    let gemini = crate::agents::gemini_dir(home).join("tmp");
+    if gemini.is_dir()
+        && !(Gemini {
+            tmp: gemini,
+            home: home.to_path_buf(),
+        })
+        .files()
+        .is_empty()
+    {
+        found.push(("gemini-cli", "Gemini CLI"));
+    }
+    if opencode_db(home).is_file() {
+        found.push(("opencode", "OpenCode"));
+    }
+    if crate::t3::offline_db(home).is_file() {
+        found.push(("t3code", "T3 Code"));
+    }
+    found
 }
 
 #[cfg(test)]

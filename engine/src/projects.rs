@@ -7,18 +7,25 @@
 //! and keeps `<data>/sessions.db` incrementally indexed by source mtime/size.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
+use std::sync::Mutex;
+use std::time::Duration;
 
 use anyhow::{Result, bail};
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::types::Value as SqlValue;
+use rusqlite::{Connection, OpenFlags, params, params_from_iter};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::audit::Entry;
-use crate::gateway::{Gateway, client_name};
+use crate::broker::{self, Scope};
+use crate::capture::SUNDAY;
+use crate::gateway::Gateway;
 use crate::mcp::{Client, ToolResult};
 use crate::paths::{self, Paths};
+use crate::process;
 use crate::sessions::{self, IndexedSession, Role};
 use crate::state;
 use crate::t3;
@@ -28,8 +35,12 @@ const INDEX_DB_FILE: &str = "sessions.db";
 const MAX_PROMPTS_CHARS: usize = 4_000;
 const MAX_OUTCOME_CHARS: usize = 2_000;
 const MAX_DOC_EXCERPT: usize = 1_400;
+const MAX_DOC_BYTES: u64 = 16 * 1024;
 const MAX_DIRTY_FILES: usize = 50;
 const MAX_COMMITS_INDEXED: usize = 40;
+const GIT_TIMEOUT: Duration = Duration::from_secs(5);
+const KNOWN_AGENTS: [&str; 5] = ["claude-code", "codex", "gemini-cli", "opencode", "t3code"];
+static REGISTRY_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct RegistryFile {
@@ -415,7 +426,57 @@ fn open_index(paths: &Paths) -> Result<Connection> {
              files
          );",
     )?;
+    restrict_index_files(paths);
     Ok(db)
+}
+
+fn restrict_private(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if path.exists() {
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+fn restrict_index_files(paths: &Paths) {
+    restrict_private(&paths.root.join(INDEX_DB_FILE));
+    restrict_private(&paths.root.join(format!("{INDEX_DB_FILE}-wal")));
+    restrict_private(&paths.root.join(format!("{INDEX_DB_FILE}-shm")));
+}
+
+fn permitted_agents(paths: &Paths, client_id: &str) -> HashSet<String> {
+    let mut allowed = HashSet::new();
+    for agent in KNOWN_AGENTS {
+        let source = sessions::source_key(agent);
+        if matches!(
+            broker::allowed(paths, client_id, &source, SUNDAY, "sessions/*"),
+            Ok(Some(Scope::Always))
+        ) {
+            allowed.insert(agent.to_string());
+        }
+    }
+    allowed
+}
+
+fn run_git_safe(root: &Path, args: &[&str]) -> Option<Output> {
+    let mut cmd = Command::new("git");
+    cmd.env("GIT_TERMINAL_PROMPT", "0")
+        .arg("-C")
+        .arg(root)
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+        ])
+        .args(args);
+    process::output_within(&mut cmd, GIT_TIMEOUT)
+        .ok()
+        .filter(|out| out.status.success())
 }
 
 fn summarize_turns(item: &IndexedSession) -> (String, String, String) {
@@ -473,8 +534,20 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
 }
 
 /// Incrementally sync `sessions.db` against coding agent session files/DBs and
-/// recent git commits of discovered/pinned projects.
+/// recent git commits of discovered/pinned projects. Only agents with an active
+/// `"always"` broker grant are indexed into `sessions.db`.
+#[allow(dead_code)]
 fn sync_index(paths: &Paths, home: &Path, db: &mut Connection) -> Result<()> {
+    let allowed = permitted_agents(paths, SUNDAY);
+    sync_index_for(paths, home, db, &allowed)
+}
+
+fn sync_index_for(
+    paths: &Paths,
+    home: &Path,
+    db: &mut Connection,
+    allowed_agents: &HashSet<String>,
+) -> Result<()> {
     let mut existing_paths: HashMap<String, (i64, i64)> = HashMap::new();
     {
         let mut stmt = db.prepare("SELECT DISTINCT path, mtime, size FROM index_sources")?;
@@ -490,13 +563,68 @@ fn sync_index(paths: &Paths, home: &Path, db: &mut Connection) -> Result<()> {
         }
     }
 
-    let changed = sessions::collect_changed_indexed_sessions(home, |_, path, mtime, size| {
-        existing_paths.get(path) != Some(&(mtime as i64, size as i64))
-    });
+    let collected =
+        sessions::collect_changed_indexed_sessions(home, allowed_agents, |_, path, mtime, size| {
+            existing_paths.get(path) != Some(&(mtime as i64, size as i64))
+        });
 
-    if !changed.is_empty() {
+    // Track keys seen in refreshed files/DBs so deleted sessions inside a DB are also pruned.
+    let mut refreshed_keys_by_path: HashMap<String, HashSet<String>> = HashMap::new();
+    for item in &collected.changed {
+        refreshed_keys_by_path
+            .entry(item.source_path.clone())
+            .or_default()
+            .insert(item.source_key.clone());
+    }
+
+    let mut revoked_agents = Vec::new();
+    {
+        let mut stmt = db.prepare("SELECT DISTINCT agent FROM sessions")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        for agent in rows.flatten() {
+            if !allowed_agents.contains(&agent) {
+                revoked_agents.push(agent);
+            }
+        }
+    }
+
+    let mut stale_keys = Vec::new();
+    {
+        let mut stmt = db.prepare("SELECT source_key, path FROM index_sources")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        for (sk, path) in rows.flatten() {
+            if !collected.active_paths.contains(&path) {
+                stale_keys.push(sk);
+            } else if let Some(fresh_keys) = refreshed_keys_by_path.get(&path) {
+                if !fresh_keys.contains(&sk) {
+                    stale_keys.push(sk);
+                }
+            }
+        }
+    }
+
+    if !revoked_agents.is_empty() || !stale_keys.is_empty() || !collected.changed.is_empty() {
         let tx = db.transaction()?;
-        for item in &changed {
+        for agent in &revoked_agents {
+            tx.execute(
+                "DELETE FROM index_sources WHERE source_key IN (SELECT source_key FROM sessions WHERE agent = ?1)",
+                params![agent],
+            )?;
+            tx.execute("DELETE FROM sessions_fts WHERE agent = ?1", params![agent])?;
+            tx.execute("DELETE FROM sessions WHERE agent = ?1", params![agent])?;
+        }
+        for sk in &stale_keys {
+            tx.execute(
+                "DELETE FROM sessions_fts WHERE source_key = ?1",
+                params![sk],
+            )?;
+            tx.execute("DELETE FROM sessions WHERE source_key = ?1", params![sk])?;
+            tx.execute(
+                "DELETE FROM index_sources WHERE source_key = ?1",
+                params![sk],
+            )?;
+        }
+        for item in &collected.changed {
             let raw_project = item.session.project.clone().unwrap_or_default();
             let canonical_root = if raw_project.trim().is_empty() {
                 String::new()
@@ -578,7 +706,8 @@ fn sync_index(paths: &Paths, home: &Path, db: &mut Connection) -> Result<()> {
         tx.commit()?;
     }
 
-    // Collect known canonical roots to refresh commit FTS when HEAD moves.
+    // Collect known canonical roots (pinned + permitted sessions/offline DBs) to
+    // refresh commit FTS and prune any commits left over from revoked/unpinned repos.
     let reg = load_registry(paths);
     let mut roots: HashSet<PathBuf> = reg
         .projects
@@ -594,11 +723,65 @@ fn sync_index(paths: &Paths, home: &Path, db: &mut Connection) -> Result<()> {
             roots.insert(PathBuf::from(r));
         }
     }
+    let mut valid_roots = roots.clone();
+    for (agent, fetch) in [
+        (
+            "opencode",
+            sessions::opencode_projects as fn(&Path) -> Vec<String>,
+        ),
+        ("gemini-cli", sessions::gemini_projects),
+        ("t3code", t3::offline_projects),
+    ] {
+        if allowed_agents.contains(agent) {
+            for raw in fetch(home) {
+                valid_roots.insert(canonicalize_project_root(Path::new(&raw)));
+            }
+        }
+    }
+
+    prune_orphaned_commits(db, &valid_roots)?;
     for root in roots {
         if root.join(".git").is_dir() {
             let _ = sync_project_commits(db, &root);
         }
     }
+    restrict_index_files(paths);
+    Ok(())
+}
+
+fn prune_orphaned_commits(db: &mut Connection, valid_roots: &HashSet<PathBuf>) -> Result<()> {
+    let mut stale_roots = HashSet::new();
+    {
+        let mut stmt = db.prepare(
+            "SELECT canonical_root FROM commit_sources
+             UNION SELECT DISTINCT canonical_root FROM commits",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        for root in rows.flatten() {
+            if !valid_roots.contains(Path::new(&root)) {
+                stale_roots.insert(root);
+            }
+        }
+    }
+    if stale_roots.is_empty() {
+        return Ok(());
+    }
+    let tx = db.transaction()?;
+    for root in &stale_roots {
+        tx.execute(
+            "DELETE FROM commits_fts WHERE canonical_root = ?1",
+            params![root],
+        )?;
+        tx.execute(
+            "DELETE FROM commits WHERE canonical_root = ?1",
+            params![root],
+        )?;
+        tx.execute(
+            "DELETE FROM commit_sources WHERE canonical_root = ?1",
+            params![root],
+        )?;
+    }
+    tx.commit()?;
     Ok(())
 }
 
@@ -618,22 +801,18 @@ fn sync_project_commits(db: &mut Connection, root: &Path) -> Result<()> {
         return Ok(());
     }
 
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args([
+    let log_limit = format!("-n{MAX_COMMITS_INDEXED}");
+    let Some(out) = run_git_safe(
+        root,
+        &[
             "log",
-            &format!("-n{MAX_COMMITS_INDEXED}"),
+            &log_limit,
             "--name-only",
             "--format=---OPENAGORA_COMMIT---%n%H\t%ct\t%s",
-        ])
-        .output();
-    let Ok(out) = output else {
+        ],
+    ) else {
         return Ok(());
     };
-    if !out.status.success() {
-        return Ok(());
-    }
 
     let parsed = parse_git_log(&String::from_utf8_lossy(&out.stdout));
     let tx = db.transaction()?;
@@ -711,7 +890,12 @@ struct AggregatedProject {
     last_activity: u64,
 }
 
-fn aggregate_projects(paths: &Paths, home: &Path, db: &Connection) -> Result<Vec<ProjectInfo>> {
+fn aggregate_projects_from_db(
+    paths: &Paths,
+    home: &Path,
+    db: &Connection,
+    allowed_agents: &HashSet<String>,
+) -> Result<Vec<ProjectInfo>> {
     let reg = load_registry(paths);
     let mut map: BTreeMap<PathBuf, AggregatedProject> = BTreeMap::new();
 
@@ -727,7 +911,7 @@ fn aggregate_projects(paths: &Paths, home: &Path, db: &Connection) -> Result<Vec
         entry.last_activity = entry.last_activity.max(p.added_at);
     }
 
-    // Add projects discovered from indexed sessions.
+    // Add projects discovered from permitted indexed sessions.
     let mut stmt = db.prepare(
         "SELECT canonical_root, raw_project, agent, COUNT(*), MAX(updated_at)
          FROM sessions WHERE canonical_root != ''
@@ -744,6 +928,9 @@ fn aggregate_projects(paths: &Paths, home: &Path, db: &Connection) -> Result<Vec
     })?;
     for row in rows.flatten() {
         let (canon_str, raw, agent, count, max_ts) = row;
+        if !allowed_agents.contains(&agent) {
+            continue;
+        }
         let canon = PathBuf::from(&canon_str);
         let entry = map.entry(canon).or_default();
         entry.sources.insert(agent);
@@ -754,13 +941,19 @@ fn aggregate_projects(paths: &Paths, home: &Path, db: &Connection) -> Result<Vec
         entry.last_activity = entry.last_activity.max(max_ts.max(0) as u64);
     }
 
-    // Add project roots from OpenCode / T3 / Gemini databases even if empty.
-    for (agent, extra) in [
-        ("opencode", sessions::opencode_projects(home)),
-        ("gemini-cli", sessions::gemini_projects(home)),
-        ("t3code", t3::offline_projects(home)),
+    // Add project roots from OpenCode / T3 / Gemini databases only when that agent is permitted.
+    for (agent, fetch) in [
+        (
+            "opencode",
+            sessions::opencode_projects as fn(&Path) -> Vec<String>,
+        ),
+        ("gemini-cli", sessions::gemini_projects),
+        ("t3code", t3::offline_projects),
     ] {
-        for raw in extra {
+        if !allowed_agents.contains(agent) {
+            continue;
+        }
+        for raw in fetch(home) {
             let p = Path::new(&raw);
             let canon = canonicalize_project_root(p);
             let entry = map.entry(canon.clone()).or_default();
@@ -844,9 +1037,15 @@ pub fn list(paths: &Paths) -> Result<Vec<ProjectInfo>> {
 
 /// Same as `list`, using explicit `home` directory (for isolated tests).
 pub fn list_at(paths: &Paths, home: &Path) -> Result<Vec<ProjectInfo>> {
+    list_at_for_client(paths, home, SUNDAY)
+}
+
+fn list_at_for_client(paths: &Paths, home: &Path, client_id: &str) -> Result<Vec<ProjectInfo>> {
     let mut db = open_index(paths)?;
-    sync_index(paths, home, &mut db)?;
-    aggregate_projects(paths, home, &db)
+    let sync_allowed = permitted_agents(paths, SUNDAY);
+    sync_index_for(paths, home, &mut db, &sync_allowed)?;
+    let client_allowed = permitted_agents(paths, client_id);
+    aggregate_projects_from_db(paths, home, &db, &client_allowed)
 }
 
 /// Add/pin a project folder (canonicalizing git worktrees back to their main repo root).
@@ -862,32 +1061,35 @@ pub fn add_at(paths: &Paths, home: &Path, path: &Path, name: Option<&str>) -> Re
     }
     let canon = canonicalize_project_root(path);
     let root_str = canon.to_string_lossy().into_owned();
-    let mut reg = load_registry(paths);
-    let used: HashSet<String> = reg.projects.iter().map(|p| p.id.clone()).collect();
-    let display = name
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| display_name_for_path(&canon));
-
-    if let Some(existing) = reg
-        .projects
-        .iter_mut()
-        .find(|p| canonicalize_project_root(Path::new(&p.root)) == canon)
     {
-        if let Some(n) = name.map(str::trim).filter(|s| !s.is_empty()) {
-            existing.name = n.to_string();
+        let _guard = REGISTRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut reg = load_registry(paths);
+        let used: HashSet<String> = reg.projects.iter().map(|p| p.id.clone()).collect();
+        let display = name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| display_name_for_path(&canon));
+
+        if let Some(existing) = reg
+            .projects
+            .iter_mut()
+            .find(|p| canonicalize_project_root(Path::new(&p.root)) == canon)
+        {
+            if let Some(n) = name.map(str::trim).filter(|s| !s.is_empty()) {
+                existing.name = n.to_string();
+            }
+            existing.root = root_str.clone();
+        } else {
+            reg.projects.push(PinnedProject {
+                id: unique_slug(&display, &used),
+                name: display,
+                root: root_str.clone(),
+                added_at: state::now(),
+            });
         }
-        existing.root = root_str.clone();
-    } else {
-        reg.projects.push(PinnedProject {
-            id: unique_slug(&display, &used),
-            name: display,
-            root: root_str.clone(),
-            added_at: state::now(),
-        });
+        save_registry(paths, &reg)?;
     }
-    save_registry(paths, &reg)?;
 
     let listed = list_at(paths, home)?;
     listed
@@ -898,6 +1100,7 @@ pub fn add_at(paths: &Paths, home: &Path, path: &Path, name: Option<&str>) -> Re
 
 /// Remove/unpin a project by id, name, or path. Returns `true` if one was removed.
 pub fn remove(paths: &Paths, project: &str) -> Result<bool> {
+    let _guard = REGISTRY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut reg = load_registry(paths);
     let target = project.trim();
     let target_canon = Path::new(target)
@@ -973,11 +1176,15 @@ pub(crate) fn context_summary(paths: &Paths, cwd: Option<&str>) -> Option<String
 
 /// Find a project matching `query` (id, canonical path, name, or unambiguous substring).
 pub fn resolve(paths: &Paths, home: &Path, query: &str) -> Result<Option<ProjectInfo>> {
+    let all = list_at(paths, home)?;
+    resolve_from_list(&all, query)
+}
+
+fn resolve_from_list(all: &[ProjectInfo], query: &str) -> Result<Option<ProjectInfo>> {
     let q = query.trim();
     if q.is_empty() {
         return Ok(None);
     }
-    let all = list_at(paths, home)?;
     if let Some(found) = all
         .iter()
         .find(|p| p.id.eq_ignore_ascii_case(q) || p.root == q)
@@ -992,8 +1199,21 @@ pub fn resolve(paths: &Paths, home: &Path, query: &str) -> Result<Option<Project
             return Ok(Some(found.clone()));
         }
     }
-    if let Some(found) = all.iter().find(|p| p.name.eq_ignore_ascii_case(q)) {
-        return Ok(Some(found.clone()));
+    let exact_names: Vec<&ProjectInfo> = all
+        .iter()
+        .filter(|p| p.name.eq_ignore_ascii_case(q))
+        .collect();
+    if exact_names.len() == 1 {
+        return Ok(Some(exact_names[0].clone()));
+    }
+    if exact_names.len() > 1 {
+        let choices = exact_names
+            .iter()
+            .take(5)
+            .map(|p| format!("{} ({})", p.id, p.root))
+            .collect::<Vec<_>>()
+            .join(", ");
+        bail!("ambiguous project {query:?}; matches: {choices}. Specify project id or path.");
     }
     let ql = q.to_lowercase();
     let matches: Vec<&ProjectInfo> = all
@@ -1004,10 +1224,19 @@ pub fn resolve(paths: &Paths, home: &Path, query: &str) -> Result<Option<Project
                 || p.root.to_lowercase().contains(&ql)
         })
         .collect();
-    if matches.len() == 1 {
-        return Ok(Some(matches[0].clone()));
+    match matches.len() {
+        0 => Ok(None),
+        1 => Ok(Some(matches[0].clone())),
+        _ => {
+            let choices = matches
+                .iter()
+                .take(5)
+                .map(|p| format!("{} ({})", p.name, p.id))
+                .collect::<Vec<_>>()
+                .join(", ");
+            bail!("ambiguous project {query:?}; matches: {choices}. Specify project id or path.");
+        }
     }
-    Ok(matches.into_iter().next().cloned())
 }
 
 /// Build a project brief (git status, recent commits, key docs, recent sessions).
@@ -1018,15 +1247,48 @@ pub fn brief(paths: &Paths, project: &str) -> Result<ProjectBrief> {
 
 /// Same as `brief`, using explicit `home` directory (for isolated tests).
 pub fn brief_at(paths: &Paths, home: &Path, project: &str) -> Result<ProjectBrief> {
-    let Some(info) = resolve(paths, home, project)? else {
+    let mut db = open_index(paths)?;
+    let allowed = permitted_agents(paths, SUNDAY);
+    sync_index_for(paths, home, &mut db, &allowed)?;
+    let all = aggregate_projects_from_db(paths, home, &db, &allowed)?;
+    let Some(info) = resolve_from_list(&all, project)? else {
         bail!("no project matching {project:?}. Call project_list to see known projects.");
     };
-    let mut db = open_index(paths)?;
-    sync_index(paths, home, &mut db)?;
-    build_brief_from_db(&db, info)
+    build_brief_from_db(&db, info, &allowed)
 }
 
-fn build_brief_from_db(db: &Connection, info: ProjectInfo) -> Result<ProjectBrief> {
+fn push_in_clause(sql: &mut String, column: &str, values: &[String], args: &mut Vec<SqlValue>) {
+    sql.push_str(column);
+    sql.push_str(" IN (");
+    for (idx, val) in values.iter().enumerate() {
+        if idx > 0 {
+            sql.push_str(", ");
+        }
+        args.push(SqlValue::Text(val.clone()));
+        sql.push('?');
+    }
+    sql.push(')');
+}
+
+fn indexed_session_summary(item: &IndexedSession) -> SessionSummary {
+    let (title, _, outcome) = summarize_turns(item);
+    SessionSummary {
+        agent: item.agent.clone(),
+        session_id: item.session.id.clone(),
+        title,
+        branch: item.branch.clone().filter(|b| !b.is_empty()),
+        updated_at: item.session.updated_at,
+        touched_files: item.touched_files.iter().take(16).cloned().collect(),
+        errors: item.errors.iter().take(5).cloned().collect(),
+        outcome: (!outcome.is_empty()).then(|| truncate_chars(&outcome, 320)),
+    }
+}
+
+fn build_brief_from_db(
+    db: &Connection,
+    info: ProjectInfo,
+    allowed_agents: &HashSet<String>,
+) -> Result<ProjectBrief> {
     let root = Path::new(&info.root);
     let dirty_files = if info.exists && root.join(".git").is_dir() {
         git_dirty_files(root)
@@ -1059,13 +1321,19 @@ fn build_brief_from_db(db: &Connection, info: ProjectInfo) -> Result<ProjectBrie
     };
 
     let mut recent_sessions = Vec::new();
-    {
-        let mut stmt = db.prepare(
+    if !allowed_agents.is_empty() {
+        let mut allowed_list: Vec<String> = allowed_agents.iter().cloned().collect();
+        allowed_list.sort();
+        let mut sql = String::from(
             "SELECT agent, session_id, title, branch, updated_at, touched_files, errors, outcome
-             FROM sessions WHERE canonical_root = ?1
-             ORDER BY updated_at DESC LIMIT 10",
-        )?;
-        let rows = stmt.query_map(params![&info.root], |r| {
+             FROM sessions WHERE canonical_root = ? AND ",
+        );
+        let mut args: Vec<SqlValue> = vec![SqlValue::Text(info.root.clone())];
+        push_in_clause(&mut sql, "agent", &allowed_list, &mut args);
+        sql.push_str(" ORDER BY updated_at DESC LIMIT 10");
+
+        let mut stmt = db.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(args.iter()), |r| {
             let files: String = r.get(5)?;
             let errs: String = r.get(6)?;
             let out: String = r.get(7)?;
@@ -1106,17 +1374,9 @@ fn split_lines_capped(text: &str, max: usize) -> Vec<String> {
 }
 
 fn git_dirty_files(root: &Path) -> Vec<String> {
-    let Ok(out) = Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(["status", "--porcelain", "-uall"])
-        .output()
-    else {
+    let Some(out) = run_git_safe(root, &["status", "--porcelain", "-uall"]) else {
         return Vec::new();
     };
-    if !out.status.success() {
-        return Vec::new();
-    }
     String::from_utf8_lossy(&out.stdout)
         .lines()
         .map(str::trim_end)
@@ -1128,15 +1388,32 @@ fn git_dirty_files(root: &Path) -> Vec<String> {
 
 fn read_project_docs(root: &Path) -> Vec<ProjectDoc> {
     const CANDIDATES: &[&str] = &["CLAUDE.md", "AGENTS.md", "GEMINI.md", "README.md"];
+    let Ok(canon_root) = std::fs::canonicalize(root) else {
+        return Vec::new();
+    };
     let mut docs = Vec::new();
     for file in CANDIDATES {
         let p = root.join(file);
-        if !p.is_file() {
-            continue;
-        }
-        let Ok(raw) = std::fs::read_to_string(&p) else {
+        let Ok(meta) = std::fs::symlink_metadata(&p) else {
             continue;
         };
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            continue;
+        }
+        let Ok(canon_file) = std::fs::canonicalize(&p) else {
+            continue;
+        };
+        if !canon_file.starts_with(&canon_root) {
+            continue;
+        }
+        let Ok(handle) = std::fs::File::open(&canon_file) else {
+            continue;
+        };
+        let mut buf = Vec::new();
+        if handle.take(MAX_DOC_BYTES).read_to_end(&mut buf).is_err() {
+            continue;
+        }
+        let raw = String::from_utf8_lossy(&buf);
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             continue;
@@ -1206,10 +1483,36 @@ pub fn search_at(
     project: Option<&str>,
     limit: usize,
 ) -> Result<SearchResults> {
+    search_at_for_client(paths, home, SUNDAY, query, project, limit)
+}
+
+fn search_at_for_client(
+    paths: &Paths,
+    home: &Path,
+    client_id: &str,
+    query: &str,
+    project: Option<&str>,
+    limit: usize,
+) -> Result<SearchResults> {
     let mut db = open_index(paths)?;
-    sync_index(paths, home, &mut db)?;
+    let sync_allowed = permitted_agents(paths, SUNDAY);
+    sync_index_for(paths, home, &mut db, &sync_allowed)?;
+    let client_allowed = permitted_agents(paths, client_id);
+    search_with_db(paths, home, &db, query, project, limit, &client_allowed)
+}
+
+fn search_with_db(
+    paths: &Paths,
+    home: &Path,
+    db: &Connection,
+    query: &str,
+    project: Option<&str>,
+    limit: usize,
+    allowed_agents: &HashSet<String>,
+) -> Result<SearchResults> {
+    let accessible = aggregate_projects_from_db(paths, home, db, allowed_agents)?;
     let filter_info = match project {
-        Some(p) if !p.trim().is_empty() => resolve(paths, home, p)?,
+        Some(p) if !p.trim().is_empty() => resolve_from_list(&accessible, p)?,
         _ => None,
     };
     if project.is_some_and(|p| !p.trim().is_empty()) && filter_info.is_none() {
@@ -1230,23 +1533,38 @@ pub fn search_at(
         });
     };
 
-    let all_projects = aggregate_projects(paths, home, &db)?;
-    let name_by_root: HashMap<String, String> =
-        all_projects.into_iter().map(|p| (p.root, p.name)).collect();
+    let name_by_root: HashMap<String, String> = accessible
+        .iter()
+        .map(|p| (p.root.clone(), p.name.clone()))
+        .collect();
+    let accessible_roots: Vec<String> = accessible.iter().map(|p| p.root.clone()).collect();
+    let mut allowed_list: Vec<String> = allowed_agents.iter().cloned().collect();
+    allowed_list.sort();
 
     let mut sessions_hits = Vec::new();
-    {
-        let mut stmt = db.prepare(
+    if !allowed_list.is_empty() && (filter_root.is_some() || !accessible_roots.is_empty()) {
+        let mut sql = String::from(
             "SELECT s.agent, s.session_id, s.canonical_root, s.title, s.branch, s.updated_at,
                     s.touched_files, s.errors,
                     snippet(sessions_fts, -1, '[', ']', '…', 20)
              FROM sessions_fts
              JOIN sessions s ON s.source_key = sessions_fts.source_key
-             WHERE sessions_fts MATCH ?1 AND (?2 IS NULL OR s.canonical_root = ?2)
-             ORDER BY bm25(sessions_fts), s.updated_at DESC
-             LIMIT ?3",
-        )?;
-        let rows = stmt.query_map(params![&fts, filter_root, limit], |r| {
+             WHERE sessions_fts MATCH ? AND ",
+        );
+        let mut args: Vec<SqlValue> = vec![SqlValue::Text(fts.clone())];
+        push_in_clause(&mut sql, "s.agent", &allowed_list, &mut args);
+        if let Some(root) = filter_root {
+            sql.push_str(" AND s.canonical_root = ?");
+            args.push(SqlValue::Text(root.to_string()));
+        } else {
+            sql.push_str(" AND ");
+            push_in_clause(&mut sql, "s.canonical_root", &accessible_roots, &mut args);
+        }
+        sql.push_str(" ORDER BY bm25(sessions_fts), s.updated_at DESC LIMIT ?");
+        args.push(SqlValue::Integer(limit));
+
+        let mut stmt = db.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(args.iter()), |r| {
             let root: String = r.get(2)?;
             let branch: String = r.get(4)?;
             let files: String = r.get(6)?;
@@ -1273,17 +1591,26 @@ pub fn search_at(
     }
 
     let mut commits_hits = Vec::new();
-    {
-        let mut stmt = db.prepare(
+    if filter_root.is_some() || !accessible_roots.is_empty() {
+        let mut sql = String::from(
             "SELECT c.canonical_root, c.sha, c.author_ts, c.subject,
                     snippet(commits_fts, -1, '[', ']', '…', 16)
              FROM commits_fts
              JOIN commits c ON c.canonical_root = commits_fts.canonical_root AND c.sha = commits_fts.sha
-             WHERE commits_fts MATCH ?1 AND (?2 IS NULL OR c.canonical_root = ?2)
-             ORDER BY bm25(commits_fts), c.author_ts DESC
-             LIMIT ?3",
-        )?;
-        let rows = stmt.query_map(params![&fts, filter_root, limit], |r| {
+             WHERE commits_fts MATCH ? AND ",
+        );
+        let mut args: Vec<SqlValue> = vec![SqlValue::Text(fts)];
+        if let Some(root) = filter_root {
+            sql.push_str("c.canonical_root = ?");
+            args.push(SqlValue::Text(root.to_string()));
+        } else {
+            push_in_clause(&mut sql, "c.canonical_root", &accessible_roots, &mut args);
+        }
+        sql.push_str(" ORDER BY bm25(commits_fts), c.author_ts DESC LIMIT ?");
+        args.push(SqlValue::Integer(limit));
+
+        let mut stmt = db.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(args.iter()), |r| {
             let root: String = r.get(0)?;
             Ok(SearchCommitHit {
                 project_name: name_by_root
@@ -1374,8 +1701,15 @@ impl Gateway {
     }
 
     fn tool_project_list(&self, client: &Client) -> ToolResult {
+        if client.id != SUNDAY {
+            return ToolResult::error("Only Sunday may access project context.");
+        }
         let mut entry = Entry::new(&client.id, "project_list", "all");
-        match list(&self.paths) {
+        let listed = (|| -> Result<Vec<ProjectInfo>> {
+            let home = paths::home()?;
+            list_at_for_client(&self.paths, &home, &client.id)
+        })();
+        match listed {
             Ok(items) => {
                 entry.outcome = format!("{} projects", items.len());
                 self.audit(&entry);
@@ -1417,67 +1751,113 @@ impl Gateway {
         }
     }
 
-    fn filter_agents_with_permission<T>(
-        &self,
-        client: &Client,
-        items: Vec<T>,
-        agent_of: impl Fn(&T) -> &str,
-    ) -> (Vec<T>, Vec<String>) {
-        let mut decisions: HashMap<String, bool> = HashMap::new();
-        let mut skipped = Vec::new();
-        let mut kept = Vec::new();
-        for item in items {
-            let agent = agent_of(&item).to_string();
-            let allowed = if let Some(&cached) = decisions.get(&agent) {
-                cached
-            } else {
-                let ok = self
-                    .may_read_agent(client, &agent, &client_name(&agent))
-                    .is_ok();
-                decisions.insert(agent.clone(), ok);
-                if !ok {
-                    skipped.push(agent_name_label(&agent));
-                }
-                ok
-            };
-            if allowed {
-                kept.push(item);
-            }
-        }
-        (kept, skipped)
-    }
-
     fn tool_project_brief(&self, client: &Client, args: &Value) -> ToolResult {
+        if client.id != SUNDAY {
+            return ToolResult::error("Only Sunday may access project context.");
+        }
         let project = args["project"].as_str().unwrap_or_default();
         if project.trim().is_empty() {
             return ToolResult::error("project is required");
         }
         let mut entry = Entry::new(&client.id, "project_brief", project);
-        let mut data = match brief(&self.paths, project) {
-            Ok(b) => b,
+
+        let result = (|| -> Result<ProjectBrief> {
+            let home = paths::home()?;
+            let mut db = open_index(&self.paths)?;
+            let mut allowed = permitted_agents(&self.paths, &client.id);
+            sync_index_for(&self.paths, &home, &mut db, &allowed)?;
+            let accessible = aggregate_projects_from_db(&self.paths, &home, &db, &allowed)?;
+            let Some(info) = resolve_from_list(&accessible, project)? else {
+                bail!("no project matching {project:?}. Call project_list to see known projects.");
+            };
+
+            let mut skipped_agents = Vec::new();
+            let mut once_agents = HashSet::new();
+            let mut newly_always = false;
+            for (agent, label) in sessions::agents_present_on_disk(&home) {
+                if allowed.contains(agent) {
+                    continue;
+                }
+                match self.may_read_agent(client, agent, label) {
+                    Ok(()) => {
+                        let persists = matches!(
+                            broker::allowed(
+                                &self.paths,
+                                &client.id,
+                                &sessions::source_key(agent),
+                                SUNDAY,
+                                "sessions/*",
+                            ),
+                            Ok(Some(Scope::Always))
+                        );
+                        if persists {
+                            allowed.insert(agent.to_string());
+                            newly_always = true;
+                        } else {
+                            once_agents.insert(agent.to_string());
+                        }
+                    }
+                    Err(_) => {
+                        skipped_agents.push(label.to_string());
+                    }
+                }
+            }
+            if newly_always {
+                sync_index_for(&self.paths, &home, &mut db, &allowed)?;
+            }
+
+            let mut data = build_brief_from_db(&db, info, &allowed)?;
+            if !once_agents.is_empty() {
+                let target_root = PathBuf::from(&data.project.root);
+                let collected = sessions::collect_changed_indexed_sessions(
+                    &home,
+                    &once_agents,
+                    |_, _, _, _| true,
+                );
+                for item in collected.changed {
+                    let Some(raw) = item
+                        .session
+                        .project
+                        .as_deref()
+                        .filter(|p| !p.trim().is_empty())
+                    else {
+                        continue;
+                    };
+                    if canonicalize_project_root(Path::new(raw)) == target_root {
+                        data.recent_sessions.push(indexed_session_summary(&item));
+                    }
+                }
+                data.recent_sessions
+                    .sort_by_key(|s| std::cmp::Reverse(s.updated_at));
+                data.recent_sessions.truncate(10);
+            }
+            data.skipped_agents = skipped_agents;
+            Ok(data)
+        })();
+
+        match result {
+            Ok(data) => {
+                entry.outcome = format!(
+                    "{} ({} sessions, {} commits)",
+                    data.project.id,
+                    data.recent_sessions.len(),
+                    data.recent_commits.len()
+                );
+                self.audit(&entry);
+                ToolResult::text(format_brief(&data))
+            }
             Err(e) => {
                 entry.outcome = format!("failed: {e:#}");
                 self.audit(&entry);
-                return ToolResult::error(format!("{e:#}"));
+                ToolResult::error(format!("{e:#}"))
             }
-        };
-
-        let (allowed_sessions, skipped) =
-            self.filter_agents_with_permission(client, data.recent_sessions, |s| &s.agent);
-        data.recent_sessions = allowed_sessions;
-        data.skipped_agents = skipped;
-
-        entry.outcome = format!(
-            "{} ({} sessions, {} commits)",
-            data.project.id,
-            data.recent_sessions.len(),
-            data.recent_commits.len()
-        );
-        self.audit(&entry);
-        ToolResult::text(format_brief(&data))
+        }
     }
 
     fn tool_project_search(&self, client: &Client, args: &Value) -> ToolResult {
+        if client.id != SUNDAY {
+            return ToolResult::error("Only Sunday may access project context.");
+        }
         let query = args["query"].as_str().unwrap_or_default();
         if query.trim().is_empty() {
             return ToolResult::error("query is required");
@@ -1488,31 +1868,36 @@ impl Gateway {
             .map(|p| format!("{p}: {query}"))
             .unwrap_or_else(|| query.to_string());
         let mut entry = Entry::new(&client.id, "project_search", &target);
-        let mut results = match search(&self.paths, query, project, limit) {
-            Ok(r) => r,
+        let result = (|| -> Result<SearchResults> {
+            let home = paths::home()?;
+            let allowed = permitted_agents(&self.paths, &client.id);
+            let mut results =
+                search_at_for_client(&self.paths, &home, &client.id, query, project, limit)?;
+            results.skipped_agents = sessions::agents_present_on_disk(&home)
+                .into_iter()
+                .filter(|(agent, _)| !allowed.contains(*agent))
+                .map(|(_, label)| label.to_string())
+                .collect();
+            Ok(results)
+        })();
+
+        match result {
+            Ok(results) => {
+                entry.outcome = format!(
+                    "{} sessions, {} commits",
+                    results.sessions.len(),
+                    results.commits.len()
+                );
+                self.audit(&entry);
+                ToolResult::text(format_search(&results))
+            }
             Err(e) => {
                 entry.outcome = format!("failed: {e:#}");
                 self.audit(&entry);
-                return ToolResult::error(format!("{e:#}"));
+                ToolResult::error(format!("{e:#}"))
             }
-        };
-        let (allowed_sessions, skipped) =
-            self.filter_agents_with_permission(client, results.sessions, |s| &s.agent);
-        results.sessions = allowed_sessions;
-        results.skipped_agents = skipped;
-
-        entry.outcome = format!(
-            "{} sessions, {} commits",
-            results.sessions.len(),
-            results.commits.len()
-        );
-        self.audit(&entry);
-        ToolResult::text(format_search(&results))
+        }
     }
-}
-
-fn agent_name_label(agent: &str) -> String {
-    client_name(agent)
 }
 
 fn format_brief(b: &ProjectBrief) -> String {
@@ -1810,6 +2195,19 @@ mod tests {
         .unwrap();
 
         let paths = Paths { root: data.clone() };
+        broker::grant(
+            &paths,
+            broker::Grant {
+                client: SUNDAY.into(),
+                source: sessions::source_key("claude-code"),
+                source_name: "Claude Code sessions".into(),
+                destination: SUNDAY.into(),
+                family: "sessions/*".into(),
+                scope: Scope::Always,
+                granted_at: 1,
+            },
+        )
+        .unwrap();
         // Adding via worktree merges to canonical repo root.
         let added = add_at(&paths, &home, &wt, None).unwrap();
         assert_eq!(added.name, "my-app");
@@ -1867,5 +2265,255 @@ mod tests {
         assert!(!after_rm[0].pinned);
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn broker_gating_revocation_pruning_limit_and_permissions() {
+        let base = tmp_dir("gating");
+        let data = base.join("data");
+        let home = base.join("home");
+        let allowed_repo = base.join("allowed-repo");
+        let hidden_repo = base.join("hidden-repo");
+        fs::create_dir_all(&data).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&allowed_repo).unwrap();
+        fs::create_dir_all(&hidden_repo).unwrap();
+
+        git(&allowed_repo, &["init", "-b", "main"]);
+        git(&allowed_repo, &["config", "user.email", "t@e.com"]);
+        git(&allowed_repo, &["config", "user.name", "Test"]);
+        fs::write(allowed_repo.join("README.md"), "# Allowed\n").unwrap();
+        git(&allowed_repo, &["add", "."]);
+        git(&allowed_repo, &["commit", "-m", "Allowed commit"]);
+
+        git(&hidden_repo, &["init", "-b", "main"]);
+        git(&hidden_repo, &["config", "user.email", "t@e.com"]);
+        git(&hidden_repo, &["config", "user.name", "Test"]);
+        fs::write(hidden_repo.join("README.md"), "# Hidden Secret Repo\n").unwrap();
+        git(&hidden_repo, &["add", "."]);
+        git(&hidden_repo, &["commit", "-m", "Secret repo commit"]);
+
+        // Seed 3 denied Gemini sessions (newer) and 1 allowed Claude session (older).
+        let gem_chats = home.join(".gemini/tmp/secret/chats");
+        fs::create_dir_all(&gem_chats).unwrap();
+        fs::write(
+            home.join(".gemini/tmp/secret/.project_root"),
+            format!("{}\n", hidden_repo.display()),
+        )
+        .unwrap();
+        for i in 1..=3 {
+            fs::write(
+                gem_chats.join(format!("session-2026-10-12T1{i}-00-g{i}.json")),
+                serde_json::to_string(&json!({
+                    "sessionId": format!("gem-secret-{i}"),
+                    "startTime": format!("2026-10-12T1{i}:00:00Z"),
+                    "lastUpdated": format!("2026-10-12T1{i}:05:00Z"),
+                    "messages": [
+                        {"type": "user", "content": format!("Check secretphrase {i}")},
+                        {"type": "gemini", "content": "Analyzed sharedneedle across hidden repo"}
+                    ]
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        }
+
+        let claude_dir = home.join(".claude/projects/-allowed");
+        fs::create_dir_all(&claude_dir).unwrap();
+        let claude_file = claude_dir.join("claude-allow-1.jsonl");
+        fs::write(
+            &claude_file,
+            [
+                json!({
+                    "type": "user",
+                    "cwd": allowed_repo.to_string_lossy(),
+                    "gitBranch": "main",
+                    "timestamp": "2026-10-12T08:00:00Z",
+                    "message": {"content": "Check sharedneedle in allowed repo"}
+                }),
+                json!({
+                    "type": "assistant",
+                    "timestamp": "2026-10-12T08:01:00Z",
+                    "message": {"content": [{"type": "text", "text": "Fixed sharedneedle"}]}
+                }),
+            ]
+            .iter()
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        )
+        .unwrap();
+
+        let paths = Paths { root: data.clone() };
+        broker::grant(
+            &paths,
+            broker::Grant {
+                client: SUNDAY.into(),
+                source: sessions::source_key("claude-code"),
+                source_name: "Claude Code sessions".into(),
+                destination: SUNDAY.into(),
+                family: "sessions/*".into(),
+                scope: Scope::Always,
+                granted_at: 1,
+            },
+        )
+        .unwrap();
+
+        // List & search must NOT see hidden-repo or gemini-cli while unpermitted.
+        let listed = list_at(&paths, &home).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].name, "allowed-repo");
+        assert!(brief_at(&paths, &home, "hidden-repo").is_err());
+
+        // Check sessions.db file mode is 0600 on Unix.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(data.join(INDEX_DB_FILE))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // Verify unpermitted sessions were never written to sessions.db.
+        {
+            let db = open_index(&paths).unwrap();
+            let gem_count: i64 = db
+                .query_row(
+                    "SELECT COUNT(*) FROM sessions WHERE agent = 'gemini-cli'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(gem_count, 0);
+        }
+
+        // Even with limit=1 and an extraneous denied row injected into SQL, LIMIT applies after
+        // filtering in SQL so allowed hit is NOT starved.
+        {
+            let db = open_index(&paths).unwrap();
+            db.execute(
+                "INSERT INTO sessions(source_key, agent, session_id, title, canonical_root, started_at, updated_at, prompts, outcome)
+                 VALUES('gemini-cli:poison', 'gemini-cli', 'poison', 'sharedneedle', ?1, 9999999999, 9999999999, 'sharedneedle', 'sharedneedle')",
+                params![allowed_repo.canonicalize().unwrap().to_string_lossy().as_ref()],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO sessions_fts(source_key, canonical_root, agent, title, prompts, outcome)
+                 VALUES('gemini-cli:poison', ?1, 'gemini-cli', 'sharedneedle', 'sharedneedle', 'sharedneedle')",
+                params![allowed_repo.canonicalize().unwrap().to_string_lossy().as_ref()],
+            )
+            .unwrap();
+        }
+        let search_allowed = search_at(&paths, &home, "sharedneedle", None, 1).unwrap();
+        assert_eq!(search_allowed.sessions.len(), 1);
+        assert_eq!(search_allowed.sessions[0].agent, "claude-code");
+
+        // Grant Gemini -> secret repo becomes visible.
+        broker::grant(
+            &paths,
+            broker::Grant {
+                client: SUNDAY.into(),
+                source: sessions::source_key("gemini-cli"),
+                source_name: "Gemini CLI sessions".into(),
+                destination: SUNDAY.into(),
+                family: "sessions/*".into(),
+                scope: Scope::Always,
+                granted_at: 2,
+            },
+        )
+        .unwrap();
+        let listed_both = list_at(&paths, &home).unwrap();
+        assert_eq!(listed_both.len(), 2);
+
+        // Revoke Gemini -> sync_index purges Gemini sessions, FTS, and hidden-repo commits.
+        broker::revoke_where(
+            &paths,
+            &sessions::source_key("gemini-cli"),
+            Some(SUNDAY),
+            None,
+        )
+        .unwrap();
+        let after_revoke = list_at(&paths, &home).unwrap();
+        assert_eq!(after_revoke.len(), 1);
+        assert_eq!(after_revoke[0].name, "allowed-repo");
+        let after_search = search_at(&paths, &home, "secretphrase", None, 10).unwrap();
+        assert!(after_search.sessions.is_empty());
+        let after_commit_search = search_at(&paths, &home, "Secret", None, 10).unwrap();
+        assert!(after_commit_search.commits.is_empty());
+
+        // Deleting a permitted session file prunes it on the next sync.
+        fs::remove_file(&claude_file).unwrap();
+        let after_del = search_at(&paths, &home, "sharedneedle", None, 10).unwrap();
+        assert!(after_del.sessions.is_empty());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn read_project_docs_rejects_symlinks_and_caps_bytes() {
+        let base = tmp_dir("docs");
+        let repo = base.join("repo");
+        let outside = base.join("secret.txt");
+        fs::create_dir_all(&repo).unwrap();
+        fs::write(&outside, "TOP_SECRET_DO_NOT_READ").unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, repo.join("CLAUDE.md")).unwrap();
+        }
+        // Oversized README > MAX_DOC_BYTES should load truncated without panicking/oom.
+        let big = format!("{}END_MARKER", "a".repeat((MAX_DOC_BYTES as usize) + 4096));
+        fs::write(repo.join("README.md"), big).unwrap();
+
+        let docs = read_project_docs(&repo);
+        assert!(
+            !docs.iter().any(|d| d.file == "CLAUDE.md"),
+            "symlinked doc must be skipped: {docs:?}"
+        );
+        let readme = docs.iter().find(|d| d.file == "README.md").unwrap();
+        assert!(!readme.excerpt.contains("END_MARKER"));
+        assert!(readme.excerpt.ends_with('…'));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn resolve_errors_on_ambiguous_matches() {
+        let now = 1_000;
+        let list = vec![
+            ProjectInfo {
+                id: "web-app".into(),
+                name: "web-app".into(),
+                root: "/tmp/web-app".into(),
+                pinned: true,
+                exists: true,
+                branch: None,
+                worktrees: Vec::new(),
+                sources: vec!["pinned".into()],
+                session_count: 0,
+                last_activity: now,
+            },
+            ProjectInfo {
+                id: "mobile-app".into(),
+                name: "mobile-app".into(),
+                root: "/tmp/mobile-app".into(),
+                pinned: true,
+                exists: true,
+                branch: None,
+                worktrees: Vec::new(),
+                sources: vec!["pinned".into()],
+                session_count: 0,
+                last_activity: now,
+            },
+        ];
+        assert!(resolve_from_list(&list, "app").is_err());
+        assert_eq!(
+            resolve_from_list(&list, "web").unwrap().unwrap().id,
+            "web-app"
+        );
+        assert!(resolve_from_list(&list, "missing").unwrap().is_none());
     }
 }

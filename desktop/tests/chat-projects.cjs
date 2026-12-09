@@ -126,6 +126,23 @@ async function run() {
           preview_text: 'PANIC on auth line 42',
         },
       ],
+      projectSearchHits: {
+        sessions: [
+          {
+            agent: 'claude-code',
+            session_id: 's-pkce',
+            project_name: 'openagora',
+            canonical_root: '/tmp/work/openagora',
+            title: 'Fix pkce verifier padding',
+            branch: 'feat/chat',
+            updated_at: 1760000100,
+            snippet: 'Fixed [pkce] challenge padding',
+            touched_files: ['src/auth/pkce.rs'],
+            errors: [],
+          },
+        ],
+        commits: [],
+      },
       acpReply: {
         thought: 'Inspecting project_brief first.',
         toolCall: {
@@ -183,23 +200,35 @@ async function run() {
   assert.match(lastPromptCall[2][0].text, /@screen/);
   assert.match(lastPromptCall[2][0].text, /@openagora/);
 
-  // 4. Inline ACP permission card inside chat stream.
-  await app.evaluate(({ BrowserWindow }) => {
+  // 4. Inline ACP permission card inside chat stream (session-scoped + safe Deny focus).
+  const activeSessionId = lastPromptCall[1];
+  await app.evaluate(({ BrowserWindow }, sid) => {
     const win = BrowserWindow.getAllWindows().find((w) => !w.webContents.getURL().endsWith('#panel'));
+    // Unrelated session permission must stay filtered out of the active session.
+    win.webContents.send('acp-permission', {
+      requestId: 'perm-other-session',
+      sessionId: `${sid}-other`,
+      toolCall: { toolCallId: 'tc-other', title: 'Other session op', kind: 'execute' },
+      options: [
+        { optionId: 'allow_once', kind: 'allow_once', name: 'Allow once' },
+        { optionId: 'reject_once', kind: 'reject_once', name: 'Deny' },
+      ],
+    });
     win.webContents.send('acp-permission', {
       requestId: 'perm-test-1',
-      sessionId: 'fake-acp-1',
+      sessionId: sid,
       toolCall: { toolCallId: 'tc-run', title: 'Run tests', kind: 'execute', rawInput: { command: 'cargo test' } },
       options: [
         { optionId: 'allow_once', kind: 'allow_once', name: 'Allow once' },
         { optionId: 'allow_always', kind: 'allow_always', name: 'Allow always' },
-        { optionId: 'deny', kind: 'reject_once', name: 'Deny' },
+        { optionId: 'reject_once', kind: 'reject_once', name: 'Deny' },
       ],
     });
-  });
+  }, activeSessionId);
   const permCard = page.getByRole('alertdialog', { name: 'Run tests' });
   await permCard.waitFor();
-  // Safety check: initial focus lands on Deny, not Allow.
+  assert.equal(await page.getByRole('alertdialog', { name: 'Other session op' }).count(), 0);
+  // Safety check: initial focus lands on Deny, not Allow (even when optionId is reject_once).
   assert.equal(await page.evaluate(() => document.activeElement?.textContent), 'Deny');
   await permCard.getByRole('button', { name: 'Allow once' }).click();
   await permCard.waitFor({ state: 'detached' });
@@ -215,12 +244,14 @@ async function run() {
     return t.some((x) => x.id === 't3code' && x.visible && x.bounds.x > 300);
   }, 'T3 Code placed on right half in Split View');
 
-  // Cmd+K (or Ctrl+K on Linux/Windows) opens palette and covers WebContentsView.
+  // Cmd+K (or Ctrl+K on Linux/Windows) opens palette, surfaces live projects-search results, and covers WebContentsView.
   const combo = process.platform === 'darwin' ? 'Meta+K' : 'Control+K';
   await page.keyboard.press(combo);
   const palette = page.getByRole('dialog', { name: 'Command palette' });
   await palette.waitFor();
   await waitFor(async () => !(await tabs(app))[0].visible, 'tab hidden under command palette');
+  await page.getByLabel('Search commands').fill('pkce');
+  await palette.getByRole('option', { name: /Fix pkce verifier padding/ }).waitFor();
   await page.getByLabel('Search commands').fill('All Projects');
   await page.keyboard.press('Enter');
   await palette.waitFor({ state: 'detached' });
@@ -229,6 +260,42 @@ async function run() {
   // Exit split cleanly.
   await page.getByRole('button', { name: 'Exit split' }).click();
   await waitFor(async () => !(await tabs(app))[0].visible, 'T3 tab hidden after exiting split');
+
+  // ChatView stays mounted when switching away to Settings and back (preserving drafts).
+  await page.getByPlaceholder(/Message Sunday/).fill('draft kept across tab switch');
+  await page.getByRole('button', { name: 'Settings', exact: true }).click();
+  await page.getByRole('heading', { name: 'Settings', exact: true }).waitFor();
+  await page.getByRole('button', { name: 'All Projects', exact: true }).click();
+  assert.equal(await page.getByPlaceholder(/Message Sunday/).inputValue(), 'draft kept across tab switch');
+  await page.getByPlaceholder(/Message Sunday/).fill('');
+
+  // Approval card still renders in Hermes Web UI fallback mode without deadlocking.
+  await app.evaluate(({ BrowserWindow }) => {
+    const win = BrowserWindow.getAllWindows().find((w) => !w.webContents.getURL().endsWith('#panel'));
+    win.webContents.send('acp-status', { state: 'error', available: true, error: 'temporary fallback test', protocolVersion: null, agentInfo: null });
+  });
+  await page.getByRole('button', { name: 'Open Hermes Chat', exact: true }).click();
+  await page.locator('.chat-pane .webview-wrap').waitFor();
+  daemon.send({
+    id: 'ask-fallback',
+    method: 'confirm/ask',
+    params: {
+      client: 'sunday',
+      title: 'Let Sunday see Notes?',
+      message: 'Sunday asks to see Notes.',
+      choices: [{ id: 'once', label: 'Allow once' }, { id: 'always', label: 'Always allow' }],
+    },
+  });
+  const fallbackDialog = page.getByRole('alertdialog', { name: 'Let Sunday see Notes?' });
+  await fallbackDialog.waitFor();
+  await fallbackDialog.getByRole('button', { name: /Don.?t allow/ }).click();
+  assert.deepEqual((await daemon.reply('ask-fallback')).result, { allowed: false });
+  await app.evaluate(({ BrowserWindow }) => {
+    const win = BrowserWindow.getAllWindows().find((w) => !w.webContents.getURL().endsWith('#panel'));
+    win.webContents.send('acp-status', { state: 'ready', available: true, error: null, protocolVersion: 1, agentInfo: { name: 'hermes-agent' } });
+  });
+  await page.getByRole('button', { name: 'Use Native Chat', exact: true }).click();
+  await page.getByPlaceholder(/Message Sunday/).waitFor();
 
   // 6. Spotlight panel remembers bounds across hides.
   daemon.handle('shortcut/pressed', () => ({ target: null, verdict: 'unknown', unknown: null, pick: false, item: null, error: null }));

@@ -178,3 +178,65 @@ test("AcpClient handles initialize, newSession, streaming updates, permissions, 
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("AcpClient preserves unavailable status on unsupported acp exit and enforces prompt timeout with cancel", async () => {
+  // 1. Old Hermes exiting immediately with unsupported acp -> state must stay "unavailable" (not "error").
+  const unavailClient = new AcpClient({
+    findHermes: () => "/fake/old-hermes",
+    spawnProcess: () =>
+      spawn(
+        process.execPath,
+        ["-e", "process.stderr.write('error: unrecognized arguments: acp\\n'); process.exit(2);"],
+        { stdio: ["pipe", "pipe", "pipe"] },
+      ),
+  });
+  const unavail = await unavailClient.ensureStarted();
+  assert.equal(unavail.state, "unavailable");
+  assert.equal(unavail.available, false);
+
+  // 2. Prompt timeout triggers session/cancel and rejects cleanly; exited child stdin writes don't crash.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "oa-acp-timeout-"));
+  const seenMethods = [];
+  const timeoutClient = new AcpClient({
+    findHermes: () => "/fake/hermes",
+    promptTimeoutMs: 60,
+    spawnProcess: () => {
+      const script = path.join(dir, "hang-prompt.cjs");
+      fs.writeFileSync(
+        script,
+        `
+const readline = require("node:readline");
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } }));
+  } else if (msg.method === "session/new") {
+    console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "s-hang" } }));
+  } else if (msg.method === "session/cancel") {
+    console.log(JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { sessionId: msg.params.sessionId, update: { sessionUpdate: "cancelled" } } }));
+  }
+});
+`,
+      );
+      return spawn(process.execPath, [script], { stdio: ["pipe", "pipe", "pipe"] });
+    },
+  });
+  timeoutClient.on("update", (u) => seenMethods.push(u.update.sessionUpdate));
+  try {
+    await timeoutClient.ensureStarted();
+    await timeoutClient.newSession(dir);
+    await assert.rejects(
+      () => timeoutClient.prompt("s-hang", [{ type: "text", text: "hang forever" }]),
+      /timed out/,
+    );
+    await new Promise((r) => setTimeout(r, 40));
+    assert.ok(seenMethods.includes("cancelled"));
+    // Repeated cancel after stop must not crash.
+    timeoutClient.stop();
+    timeoutClient.cancel("s-hang");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

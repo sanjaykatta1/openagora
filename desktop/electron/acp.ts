@@ -91,6 +91,15 @@ export interface AcpClientOptions {
     args: string[],
   ) => ChildProcessWithoutNullStreams;
   requestTimeoutMs?: number;
+  promptTimeoutMs?: number;
+}
+
+const DEFAULT_PROMPT_TIMEOUT_MS = 10 * 60_000;
+
+function isUnsupportedAcpMessage(text: string): boolean {
+  return /unrecognized arguments:\s*acp|unknown command.*acp|no such command.*acp|invalid choice.*acp|acp.*not supported/i.test(
+    text,
+  );
 }
 
 interface PendingRpc {
@@ -122,6 +131,7 @@ export class AcpClient extends EventEmitter {
   private readonly findHermes: () => string | undefined;
   private readonly spawnProcess: (command: string, args: string[]) => ChildProcessWithoutNullStreams;
   private readonly requestTimeoutMs: number;
+  private readonly promptTimeoutMs: number;
 
   private child: ChildProcessWithoutNullStreams | null = null;
   private lines: readline.Interface | null = null;
@@ -147,6 +157,7 @@ export class AcpClient extends EventEmitter {
     this.profile = options.profile ?? "sunday";
     this.findHermes = options.findHermes ?? (() => resolveHermesExecutable());
     this.requestTimeoutMs = options.requestTimeoutMs ?? 30_000;
+    this.promptTimeoutMs = options.promptTimeoutMs ?? DEFAULT_PROMPT_TIMEOUT_MS;
     this.spawnProcess = options.spawnProcess ?? ((command, args) => {
       const dirs = commandDirectories();
       return spawn(command, args, {
@@ -221,6 +232,13 @@ export class AcpClient extends EventEmitter {
       }
     });
 
+    child.stdin.on("error", (err) => {
+      // Prevent unhandled EPIPE / broken-pipe crashes when child exits mid-write.
+      const msg = `ACP stdin error: ${err.message}`;
+      this.stderrTail.push(msg);
+      if (this.stderrTail.length > 20) this.stderrTail.shift();
+    });
+
     child.on("error", (err) => {
       this.handleProcessExit(`ACP process error: ${err.message}`);
     });
@@ -251,14 +269,17 @@ export class AcpClient extends EventEmitter {
         agentInfo: res?.agentInfo ?? null,
       });
     } catch (err) {
+      if (this.currentStatus.state === "unavailable") {
+        this.stopChild();
+        return this.status();
+      }
       const detail = err instanceof Error ? err.message : String(err);
-      const unavailable = /unknown|unrecognized|no such command|not found|acp/i.test(detail)
-        && this.currentStatus.state === "stopped";
+      const unavailable = isUnsupportedAcpMessage(detail) || this.stderrTail.some(isUnsupportedAcpMessage);
       this.stopChild();
       return this.setStatus({
         state: unavailable ? "unavailable" : "error",
         available: !unavailable,
-        error: detail,
+        error: unavailable ? "Installed Hermes version doesn’t support ACP yet." : detail,
         protocolVersion: null,
         agentInfo: null,
       });
@@ -272,7 +293,10 @@ export class AcpClient extends EventEmitter {
       this.lines.close();
       this.lines = null;
     }
-    if (child) child.removeAllListeners();
+    if (child) {
+      child.stdin.removeAllListeners("error");
+      child.removeAllListeners();
+    }
 
     for (const [id, entry] of this.pending) {
       if (entry.timer) clearTimeout(entry.timer);
@@ -286,7 +310,7 @@ export class AcpClient extends EventEmitter {
 
     if (this.stopping) {
       this.setStatus({ state: "stopped", error: null, protocolVersion: null, agentInfo: null });
-    } else if (/unrecognized arguments: acp|no such command|invalid choice.*acp/i.test(reason)) {
+    } else if (isUnsupportedAcpMessage(reason)) {
       this.setStatus({
         state: "unavailable",
         available: false,
@@ -371,15 +395,17 @@ export class AcpClient extends EventEmitter {
       return;
     }
     // Respond cleanly to unsupported optional server calls so ACP never hangs.
-    this.writeMessage({
-      jsonrpc: "2.0",
-      id: rpcId,
-      error: { code: -32601, message: `Unsupported client method: ${method}` },
-    });
+    try {
+      this.writeMessage({
+        jsonrpc: "2.0",
+        id: rpcId,
+        error: { code: -32601, message: `Unsupported client method: ${method}` },
+      });
+    } catch { /* child already closed */ }
   }
 
   private writeMessage(payload: Record<string, unknown>): void {
-    if (!this.child || !this.child.stdin.writable) {
+    if (!this.child || this.child.killed || this.child.stdin.destroyed || this.child.stdin.writableEnded || !this.child.stdin.writable) {
       throw new Error("Hermes ACP stdin is not writable");
     }
     this.child.stdin.write(JSON.stringify(payload) + "\n");
@@ -389,6 +415,7 @@ export class AcpClient extends EventEmitter {
     method: string,
     params: Record<string, unknown>,
     timeoutMs: number | null,
+    onTimeout?: () => void,
   ): Promise<unknown> {
     if (!this.child || this.child.killed || !this.child.stdin.writable) {
       return Promise.reject(new Error("Hermes ACP isn’t running"));
@@ -399,6 +426,11 @@ export class AcpClient extends EventEmitter {
         ? null
         : setTimeout(() => {
             this.pending.delete(id);
+            if (onTimeout) {
+              try {
+                onTimeout();
+              } catch { /* ignore */ }
+            }
             reject(new Error(`Hermes ACP request "${method}" timed out`));
           }, timeoutMs);
       this.pending.set(id, { method, resolve, reject, timer });
@@ -471,7 +503,8 @@ export class AcpClient extends EventEmitter {
     const res = (await this.sendRequest(
       "session/prompt",
       { sessionId, prompt },
-      null,
+      this.promptTimeoutMs,
+      () => this.cancel(sessionId),
     )) as { stopReason?: string; usage?: Record<string, unknown> };
     return res ?? {};
   }
@@ -479,7 +512,9 @@ export class AcpClient extends EventEmitter {
   /** Interrupt the active turn on `sessionId`. */
   cancel(sessionId: string): void {
     if (!this.child || this.child.killed || !this.child.stdin.writable) return;
-    this.writeMessage({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId } });
+    try {
+      this.writeMessage({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId } });
+    } catch { /* ignore post-exit cancel writes */ }
   }
 
   /** Switch model for an ACP session. */

@@ -1057,3 +1057,114 @@ fn sunday_uses_project_mcp_tools_and_daemon_ipc() {
     assert!(psearch.contains("gem-proj-1"), "{psearch}");
     assert!(psearch.contains("auth/verify.rs"), "{psearch}");
 }
+
+#[test]
+fn sunday_project_mcp_gates_unpermitted_repos_and_once_grants() {
+    let mut env = Env::new();
+    env.env("GEMINI_CLI_HOME", "");
+    env.env("CODEX_HOME", "");
+
+    let pinned_repo = env.home.join("pinned-repo");
+    let secret_repo = env.home.join("secret-repo");
+    fs::create_dir_all(&pinned_repo).unwrap();
+    fs::create_dir_all(&secret_repo).unwrap();
+
+    let claude_pinned = env.home.join(".claude/projects/-pinned");
+    fs::create_dir_all(&claude_pinned).unwrap();
+    fs::write(
+        claude_pinned.join("c-once.jsonl"),
+        [
+            json!({
+                "type": "user",
+                "cwd": pinned_repo.to_string_lossy(),
+                "timestamp": "2026-10-12T08:00:00Z",
+                "message": {"content": "OnceMarker investigate bug"}
+            }),
+            json!({
+                "type": "assistant",
+                "timestamp": "2026-10-12T08:01:00Z",
+                "message": {"content": [{"type": "text", "text": "OnceAnswer fixed bug"}]}
+            }),
+        ]
+        .iter()
+        .map(|v| v.to_string())
+        .collect::<Vec<_>>()
+        .join("\n"),
+    )
+    .unwrap();
+
+    let gem_secret = env.home.join(".gemini/tmp/secret/chats");
+    fs::create_dir_all(&gem_secret).unwrap();
+    fs::write(
+        env.home.join(".gemini/tmp/secret/.project_root"),
+        format!("{}\n", secret_repo.display()),
+    )
+    .unwrap();
+    fs::write(
+        gem_secret.join("session-2026-10-12T10-00-sec.json"),
+        serde_json::to_string(&json!({
+            "sessionId": "sec-1",
+            "startTime": "2026-10-12T10:00:00Z",
+            "lastUpdated": "2026-10-12T10:05:00Z",
+            "messages": [
+                {"type": "user", "content": "ConfidentialProjectToken"},
+                {"type": "gemini", "content": "Fixed secret token"}
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut sunday = McpClient::start(&env, "sunday", true);
+    let (mut desktop, asked) = window_answering(&env, &[("Claude Code", "once")]);
+
+    let added = desktop.request(
+        "projects/add",
+        json!({"path": pinned_repo.to_string_lossy()}),
+    );
+    assert_eq!(added["result"]["project"]["pinned"], true);
+
+    // Unpermitted secret-repo must NOT appear in project_list or resolve in project_brief.
+    let (plist, err) = sunday.call("project_list", json!({}), &mut no_questions);
+    assert!(!err, "{plist}");
+    assert!(plist.contains("pinned-repo"), "{plist}");
+    assert!(!plist.contains("secret-repo"), "{plist}");
+
+    let (secret_brief, is_err) = sunday.call(
+        "project_brief",
+        json!({"project": "secret-repo"}),
+        &mut no_questions,
+    );
+    assert!(
+        is_err,
+        "unpermitted unpinned repo must fail closed: {secret_brief}"
+    );
+    assert!(
+        asked.lock().unwrap().is_empty(),
+        "must not even prompt on unpermitted repo"
+    );
+
+    // Allow Claude Code "once" on pinned-repo -> brief includes it once, without persisting to sessions.db.
+    let (pbrief, err) = sunday.call(
+        "project_brief",
+        json!({"project": "pinned-repo"}),
+        &mut no_questions,
+    );
+    assert!(!err, "{pbrief}");
+    assert!(pbrief.contains("c-once"), "{pbrief}");
+    assert!(
+        pbrief.contains("Gemini CLI"),
+        "declined agent should be listed in skipped: {pbrief}"
+    );
+
+    let (psearch, err) = sunday.call(
+        "project_search",
+        json!({"query": "OnceMarker"}),
+        &mut no_questions,
+    );
+    assert!(!err, "{psearch}");
+    assert!(
+        !psearch.contains("c-once"),
+        "Allow once must NOT persist to sessions.db: {psearch}"
+    );
+}

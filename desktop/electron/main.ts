@@ -10,7 +10,7 @@ import path from "node:path";
 import { readAgentPreferences, saveAgentPreferences } from "./preferences";
 import { registerUpdater } from "./updater";
 import { commandDirectories, launchAgent } from "./agent-launcher";
-import { AcpClient } from "./acp";
+import { AcpClient, type AcpContentBlock } from "./acp";
 import { EngineLink, parseBackground, type BackgroundState, type ConfirmAnswer, type ConfirmRequest, type Picture } from "./engine-link";
 import { capture, mayCapture, screenAccess } from "./capture";
 import { clampPanelBounds, readDesktopSettings, saveDesktopSettings, savePanelBounds, type DesktopSettings } from "./desktop-settings";
@@ -567,8 +567,78 @@ function handle(channel: string, listener: (event: Electron.IpcMainInvokeEvent, 
 
 /** Plain text for the engine's command line: one line, not an option. */
 function argument(value: unknown, what: string): string {
-  if (typeof value !== "string" || !value.trim() || value.length > 200 || /[\r\n\0]/.test(value)) throw new Error(`invalid ${what}`);
-  return value.trim();
+  if (typeof value !== "string") throw new Error(`invalid ${what}`);
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 200 || /[\r\n\0]/.test(trimmed) || trimmed.startsWith("-")) {
+    throw new Error(`invalid ${what}`);
+  }
+  return trimmed;
+}
+
+function safeRealpath(p: string): string {
+  const resolved = path.resolve(p);
+  try {
+    return fs.realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
+const MAX_PROMPT_BLOCKS = 20;
+const MAX_PROMPT_TEXT_CHARS = 200_000;
+const MAX_PROMPT_IMAGE_B64 = 14 * 1024 * 1024;
+const ALLOWED_PROMPT_MIMES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
+const ALLOWED_RESOURCE_SCHEMES = new Set(["https:", "http:", "openagora:"]);
+
+function validateAcpPrompt(prompt: unknown): AcpContentBlock[] {
+  if (!Array.isArray(prompt) || prompt.length === 0 || prompt.length > MAX_PROMPT_BLOCKS) {
+    throw new Error("invalid prompt");
+  }
+  let totalText = 0;
+  const validated: AcpContentBlock[] = [];
+  for (const raw of prompt) {
+    if (!raw || typeof raw !== "object") throw new Error("invalid prompt block");
+    const block = raw as Record<string, unknown>;
+    if (block.type === "text") {
+      if (typeof block.text !== "string") throw new Error("invalid text block");
+      totalText += block.text.length;
+      if (totalText > MAX_PROMPT_TEXT_CHARS) throw new Error("prompt text exceeds maximum size");
+      validated.push({ type: "text", text: block.text });
+    } else if (block.type === "image") {
+      if (
+        typeof block.mimeType !== "string"
+        || !ALLOWED_PROMPT_MIMES.has(block.mimeType)
+        || typeof block.data !== "string"
+        || block.data.length === 0
+        || block.data.length > MAX_PROMPT_IMAGE_B64
+        || !/^[A-Za-z0-9+/]+={0,2}$/.test(block.data)
+      ) {
+        throw new Error("invalid image block");
+      }
+      validated.push({ type: "image", mimeType: block.mimeType, data: block.data });
+    } else if (block.type === "resource_link") {
+      if (typeof block.uri !== "string" || block.uri.length === 0 || block.uri.length > 2048) {
+        throw new Error("invalid resource link");
+      }
+      let parsed: URL;
+      try {
+        parsed = new URL(block.uri);
+      } catch {
+        throw new Error("invalid resource link URL");
+      }
+      if (!ALLOWED_RESOURCE_SCHEMES.has(parsed.protocol)) {
+        throw new Error("unsupported resource link scheme");
+      }
+      validated.push({
+        type: "resource_link",
+        uri: parsed.toString(),
+        ...(typeof block.name === "string" && block.name.trim() ? { name: block.name.trim().slice(0, 200) } : {}),
+      });
+    } else {
+      throw new Error("unsupported prompt block type");
+    }
+  }
+  return validated;
 }
 
 function registerIpc(): void {
@@ -626,7 +696,10 @@ function registerIpc(): void {
   });
   // The window's own consent card is the confirmation for these.
   handle("sunday-connect", () => runEngine(["sunday", "connect", "--yes"]));
-  handle("sunday-disconnect", () => runEngine(["sunday", "disconnect", "--yes"]));
+  handle("sunday-disconnect", () => {
+    acp.stop();
+    return runEngine(["sunday", "disconnect", "--yes"]);
+  });
   handle("sunday-setup", (_e, choice: unknown) => {
     // Only these fixed choices cross into the engine.
     const flags: Record<string, string[]> = {
@@ -637,6 +710,7 @@ function registerIpc(): void {
       existing: ["--use-existing"],
     };
     if (typeof choice !== "string" || !Object.hasOwn(flags, choice)) throw new Error("invalid setup choice");
+    acp.stop();
     return runEngine(["sunday", "setup", ...flags[choice]]);
   });
   handle("logs", (_e, id: unknown) => runEngine(["logs", checkId(id), "-n", "200"]));
@@ -757,13 +831,50 @@ function registerIpc(): void {
     const res = link?.connected
       ? await link.request("desk/remove", { id: itemId }, 15_000)
       : await (async () => {
-          const r = await runEngine(["desk", "remove", itemId]);
+          const r = await runEngine(["desk", "remove", "--", itemId]);
           if (!r.ok) throw new Error(r.stderr || "could not remove desk item");
           return { removed: true };
         })();
     broadcastToWindows("desk-changed");
     return res;
   });
+
+  const resolveAllowedAcpCwd = async (rawCwd?: unknown): Promise<string> => {
+    const globalDir = sundayGlobalWorkspace();
+    if (rawCwd === undefined || rawCwd === null) return globalDir;
+    if (typeof rawCwd !== "string") throw new Error("invalid project cwd");
+    const trimmed = rawCwd.trim();
+    if (!trimmed) return globalDir;
+    if (/[\r\n\0]/.test(trimmed) || !path.isAbsolute(trimmed)) {
+      throw new Error("project cwd must be an absolute path");
+    }
+    const target = safeRealpath(trimmed);
+    if (target === safeRealpath(globalDir)) return globalDir;
+    const listed = (await ipcOrEngineJson(
+      "projects/list",
+      {},
+      ["projects", "list", "--json"],
+      "projects",
+    )) as { projects?: Array<{ root?: unknown; worktrees?: unknown[] }> };
+    const allowed = new Map<string, string>();
+    for (const p of listed?.projects ?? []) {
+      if (typeof p?.root === "string" && p.root.trim()) {
+        allowed.set(safeRealpath(p.root), p.root);
+      }
+      if (Array.isArray(p?.worktrees)) {
+        for (const wt of p.worktrees) {
+          if (typeof wt === "string" && wt.trim()) {
+            allowed.set(safeRealpath(wt), wt);
+          }
+        }
+      }
+    }
+    const matched = allowed.get(target);
+    if (!matched) {
+      throw new Error("workspace folder must be an added or discovered project");
+    }
+    return matched;
+  };
 
   handle("projects-list", () =>
     ipcOrEngineJson("projects/list", {}, ["projects", "list", "--json"], "projects"),
@@ -780,9 +891,11 @@ function registerIpc(): void {
       }
       targetPath = picked.filePaths[0];
     }
-    if (!path.isAbsolute(targetPath)) throw new Error("project path must be absolute");
-    const cleanName = typeof name === "string" && name.trim() ? name.trim().slice(0, 120) : undefined;
-    const cli = ["projects", "add", targetPath, ...(cleanName ? ["--name", cleanName] : []), "--json"];
+    if (!path.isAbsolute(targetPath) || /[\r\n\0]/.test(targetPath) || targetPath.startsWith("-")) {
+      throw new Error("project path must be an absolute directory");
+    }
+    const cleanName = typeof name === "string" && name.trim() ? argument(name, "project name").slice(0, 120) : undefined;
+    const cli = ["projects", "add", "--json", ...(cleanName ? [`--name=${cleanName}`] : []), "--", targetPath];
     const res = await ipcOrEngineJson(
       "projects/add",
       { path: targetPath, ...(cleanName ? { name: cleanName } : {}) },
@@ -797,7 +910,7 @@ function registerIpc(): void {
     const res = await ipcOrEngineJson(
       "projects/remove",
       { project: target },
-      ["projects", "remove", target, "--json"],
+      ["projects", "remove", "--json", "--", target],
       "removing project",
     );
     broadcastToWindows("projects-changed");
@@ -808,15 +921,15 @@ function registerIpc(): void {
     return ipcOrEngineJson(
       "projects/brief",
       { project: target },
-      ["projects", "brief", target, "--json"],
+      ["projects", "brief", "--json", "--", target],
       "project brief",
     );
   });
   handle("projects-search", (_e, query: unknown, project?: unknown, limit?: unknown) => {
     const q = argument(query, "search query");
-    const proj = typeof project === "string" && project.trim() ? project.trim() : undefined;
+    const proj = typeof project === "string" && project.trim() ? argument(project, "project") : undefined;
     const max = typeof limit === "number" && Number.isInteger(limit) && limit >= 1 && limit <= 50 ? limit : 15;
-    const cli = ["projects", "search", q, ...(proj ? ["--project", proj] : []), "--limit", String(max), "--json"];
+    const cli = ["projects", "search", "--limit", String(max), "--json", ...(proj ? [`--project=${proj}`] : []), "--", q];
     return ipcOrEngineJson(
       "projects/search",
       { query: q, ...(proj ? { project: proj } : {}), limit: max },
@@ -828,25 +941,30 @@ function registerIpc(): void {
   // Sunday chat via Hermes ACP (`hermes -p sunday acp`).
   handle("acp-status", () => acp.status());
   handle("acp-start", () => acp.ensureStarted());
-  handle("acp-list-sessions", (_e, cwd?: unknown, cursor?: unknown) =>
-    acp.listSessions(
-      typeof cwd === "string" && cwd.trim() ? cwd.trim() : undefined,
-      typeof cursor === "string" && cursor.trim() ? cursor.trim() : undefined,
-    ),
-  );
-  handle("acp-new-session", (_e, cwd?: unknown) => {
-    const target = typeof cwd === "string" && cwd.trim() ? cwd.trim() : sundayGlobalWorkspace();
+  handle("acp-list-sessions", async (_e, cwd?: unknown, cursor?: unknown) => {
+    const validatedCwd = typeof cwd === "string" && cwd.trim() ? await resolveAllowedAcpCwd(cwd) : undefined;
+    const validatedCursor = typeof cursor === "string" && cursor.trim()
+      ? (() => {
+          const c = cursor.trim();
+          if (c.length > 512 || /[\r\n\0]/.test(c)) throw new Error("invalid session cursor");
+          return c;
+        })()
+      : undefined;
+    return acp.listSessions(validatedCwd, validatedCursor);
+  });
+  handle("acp-new-session", async (_e, cwd?: unknown) => {
+    const target = await resolveAllowedAcpCwd(cwd);
     return acp.newSession(target);
   });
-  handle("acp-load-session", (_e, sessionId: unknown, cwd?: unknown) => {
+  handle("acp-load-session", async (_e, sessionId: unknown, cwd?: unknown) => {
     const sid = argument(sessionId, "session id");
-    const target = typeof cwd === "string" && cwd.trim() ? cwd.trim() : sundayGlobalWorkspace();
+    const target = await resolveAllowedAcpCwd(cwd);
     return acp.loadSession(sid, target);
   });
   handle("acp-prompt", (_e, sessionId: unknown, prompt: unknown) => {
     const sid = argument(sessionId, "session id");
-    if (!Array.isArray(prompt) || prompt.length === 0 || prompt.length > 20) throw new Error("invalid prompt");
-    return acp.prompt(sid, prompt);
+    const validated = validateAcpPrompt(prompt);
+    return acp.prompt(sid, validated);
   });
   handle("acp-cancel", (_e, sessionId: unknown) => {
     acp.cancel(argument(sessionId, "session id"));
@@ -857,12 +975,15 @@ function registerIpc(): void {
   handle("acp-set-mode", (_e, sessionId: unknown, modeId: unknown) =>
     acp.setMode(argument(sessionId, "session id"), argument(modeId, "mode id")),
   );
-  handle("acp-answer-permission", (_e, requestId: unknown, optionId: unknown) =>
-    acp.answerPermission(
+  handle("acp-answer-permission", (_e, requestId: unknown, optionId: unknown) => {
+    const cleanOption = typeof optionId === "string" && optionId.trim() && optionId.trim().length <= 200 && !/[\r\n\0]/.test(optionId)
+      ? optionId.trim()
+      : null;
+    return acp.answerPermission(
       argument(requestId, "permission request id"),
-      typeof optionId === "string" ? optionId : null,
-    ),
-  );
+      cleanOption,
+    );
+  });
   handle("acp-global-cwd", () => sundayGlobalWorkspace());
 
   handle("coding-agents", async () => {

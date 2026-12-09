@@ -294,7 +294,20 @@ async function installFakeEngine(app, state) {
       const proj = f().projects.find((p) => p.id === id) ?? f().projects[0];
       return { brief: { project: proj, dirty_files: [' M src/app.ts'], recent_commits: [{ sha: 'deadbeef1234', author_ts: 1760000000, subject: 'Initial commit' }], docs: [], recent_sessions: [] } };
     });
-    handle('projects-search', (_e, query) => ({ results: { query, sessions: [], commits: [] } }));
+    handle('projects-search', (_e, query) => {
+      const q = String(query || '').toLowerCase();
+      const hits = f().projectSearchHits;
+      if (hits && q) {
+        return {
+          results: {
+            query,
+            sessions: (hits.sessions || []).filter((s) => JSON.stringify(s).toLowerCase().includes(q)),
+            commits: (hits.commits || []).filter((c) => JSON.stringify(c).toLowerCase().includes(q)),
+          },
+        };
+      }
+      return { results: { query, sessions: [], commits: [] } };
+    });
     handle('desk-list', () => ({ items: f().deskItems }));
     handle('desk-remove', (_e, id) => {
       f().calls.push(['desk-remove', id]);

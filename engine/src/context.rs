@@ -70,6 +70,10 @@ pub struct Snapshot {
     /// Conversation history length seen last turn (used to detect compaction).
     #[serde(default)]
     pub history_len: usize,
+    /// Hash of the latest compaction summary seen in history (so an older
+    /// `<context_summary>` in history only triggers recovery once).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary_hash: Option<String>,
 }
 
 /// The hook's answer for one turn.
@@ -160,8 +164,10 @@ pub fn for_turn(
     };
     let history = hook_history(payload);
     let hist_len = history.map(|h| h.len()).unwrap_or(0);
+    let summary_hash = history.and_then(|h| latest_summary_hash(h));
     let rotated = !first && hook_parent_session(payload).is_some() && loaded_before.called_at > 0;
-    let compacted = !first && history.is_some_and(|h| detect_compaction(h, &loaded_before));
+    let compacted = !first
+        && history.is_some_and(|h| detect_compaction(h, &loaded_before, summary_hash.as_deref()));
     let reset_context = first || rotated || compacted;
     let before = if reset_context {
         Snapshot::default()
@@ -314,6 +320,7 @@ pub fn for_turn(
         background,
         project: project_line,
         history_len: hist_len,
+        summary_hash,
     });
     let text = (!lines.is_empty()).then(|| {
         format!(
@@ -344,30 +351,47 @@ fn hook_history(payload: &Value) -> Option<&Vec<Value>> {
         .or_else(|| payload["extra"]["conversation_history"].as_array())
 }
 
-fn history_has_text(history: &[Value], needle: &str) -> bool {
-    history.iter().any(|msg| {
-        if let Some(s) = msg["content"].as_str() {
-            return s.contains(needle);
-        }
-        if let Some(arr) = msg["content"].as_array() {
-            return arr
-                .iter()
-                .filter_map(|p| p["text"].as_str())
-                .any(|t| t.contains(needle));
-        }
-        false
-    })
+fn msg_text(msg: &Value) -> String {
+    if let Some(s) = msg["content"].as_str() {
+        return s.to_string();
+    }
+    if let Some(arr) = msg["content"].as_array() {
+        return arr
+            .iter()
+            .filter_map(|p| p["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+    String::new()
 }
 
-fn detect_compaction(history: &[Value], before: &Snapshot) -> bool {
+fn is_summary_text(text: &str) -> bool {
+    text.contains("<context_summary>")
+        || text.contains("[CONTEXT COMPACTED]")
+        || text.contains("[CONVERSATION SUMMARY]")
+}
+
+fn latest_summary_hash(history: &[Value]) -> Option<String> {
+    history
+        .iter()
+        .rev()
+        .map(msg_text)
+        .find(|t| is_summary_text(t))
+        .map(|t| sha256_hex(t.as_bytes()))
+}
+
+fn history_has_text(history: &[Value], needle: &str) -> bool {
+    history.iter().any(|msg| msg_text(msg).contains(needle))
+}
+
+fn detect_compaction(history: &[Value], before: &Snapshot, current_summary: Option<&str>) -> bool {
     if before.history_len > 0 && history.len() < before.history_len {
         return true;
     }
-    if history_has_text(history, "<context_summary>")
-        || history_has_text(history, "[CONTEXT COMPACTED]")
-        || history_has_text(history, "[CONVERSATION SUMMARY]")
-    {
-        return true;
+    if let Some(hash) = current_summary {
+        if before.summary_hash.as_deref() != Some(hash) {
+            return true;
+        }
     }
     if before.history_len > 2 && !history_has_text(history, "[OpenAgora, the current state.") {
         return true;
@@ -416,24 +440,38 @@ mod tests {
         };
         assert!(detect_compaction(
             &[serde_json::json!({"role": "user", "content": "[OpenAgora, the current state.]"})],
-            &before
+            &before,
+            None,
         ));
+        let sum_hist = [
+            serde_json::json!({"role": "system", "content": "<context_summary>...</context_summary>"}),
+        ];
+        let h1 = latest_summary_hash(&sum_hist);
         assert!(detect_compaction(
-            &[
-                serde_json::json!({"role": "system", "content": "<context_summary>...</context_summary>"})
-            ],
-            &Snapshot::default()
+            &sum_hist,
+            &Snapshot::default(),
+            h1.as_deref()
         ));
+        // Same compaction summary on a subsequent turn must not re-trigger reset.
+        let after_sum = Snapshot {
+            history_len: 1,
+            summary_hash: h1.clone(),
+            ..Snapshot::default()
+        };
+        assert!(!detect_compaction(&sum_hist, &after_sum, h1.as_deref()));
+
         assert!(detect_compaction(
             &vec![serde_json::json!({"role": "user", "content": "regular"}); 8],
-            &before
+            &before,
+            None,
         ));
         assert!(!detect_compaction(
             &vec![
                 serde_json::json!({"role": "user", "content": "[OpenAgora, the current state.]"});
                 8
             ],
-            &before
+            &before,
+            None,
         ));
     }
 
@@ -525,6 +563,24 @@ mod tests {
                 .unwrap()
                 .contains("Active project workspace: repo-x")
         );
+        remember(&paths, "sunday", &p3, t3.snapshot.as_ref().unwrap()).unwrap();
+
+        // Turn 4 still carries <context_summary> from earlier compaction plus the refreshed state -> emits nothing.
+        let p4 = serde_json::json!({
+            "session_id": "acp-1",
+            "cwd": added.root,
+            "extra": {
+                "is_first_turn": false,
+                "platform": "acp",
+                "conversation_history": [
+                    {"role": "user", "content": "<context_summary>summary only</context_summary>"},
+                    {"role": "user", "content": "[OpenAgora, the current state.]\nfollow up"},
+                    {"role": "assistant", "content": "done"}
+                ]
+            }
+        });
+        let t4 = for_turn(&engine, &catalog, "sunday", &p4, &Live::default()).unwrap();
+        assert!(t4.text.is_none(), "{:?}", t4.text);
 
         let _ = fs::remove_dir_all(&base);
     }

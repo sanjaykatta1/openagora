@@ -311,9 +311,10 @@ export function App() {
   const chosen = preferences.selectedAgent === SUNDAY_ID;
   const tabApp = view.kind === "tab" ? byId.get(view.id) : undefined;
   const detailApp = view.kind === "detail" ? byId.get(view.id) : undefined;
-  const chatAvailable = chosen && view.kind === "sunday" && stage === "running";
-  const showingDashboard = chosen && view.kind === "sunday" && stage === "running" && dashboardPage !== null;
-  const showingChat = chosen && view.kind === "sunday" && stage === "running" && dashboardPage === null;
+  const canMountChat = chosen && stage === "running" && !!sunday;
+  const chatAvailable = canMountChat && view.kind === "sunday";
+  const showingDashboard = chatAvailable && dashboardPage !== null;
+  const showingChat = chatAvailable && dashboardPage === null;
   const splitApp = splitTabId ? byId.get(splitTabId) : undefined;
   const splitActive = showingChat && !!splitApp && tabs.includes(splitApp.id);
   const showingAppTab = (tabApp?.status === "running" && tabApp.pid !== null)
@@ -458,13 +459,13 @@ export function App() {
           )}
 
           <div className={splitActive ? "workspace split" : (showingChat || view.kind === "tab") ? "workspace" : "workspace hidden"}>
-            {showingChat && (
-              <section className="pane chat-pane">
+            {canMountChat && (
+              <section className={showingChat ? "pane chat-pane" : "pane chat-pane hidden"}>
                 <ChatView
                   status={sunday}
                   project={activeProject}
                   projects={projects}
-                  asks={asks}
+                  asks={showingChat ? asks : []}
                   onAnswerAsk={(id, allowed, choice) => {
                     setAsks((a) => a.filter((r) => r.id !== id));
                     void bridge?.answerConfirm(id, allowed, choice);

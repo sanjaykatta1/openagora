@@ -83,7 +83,6 @@ async function run() {
   assert.equal(await panelVisible(app), true);
   assert.match(await panel.locator('.bar').innerText(), /^Sunday/);
   assert.equal(await app.evaluate(() => globalThis.openagoraTest.panel().isAlwaysOnTop()), true);
-  await waitFor(() => dashboard.requests.includes('/models?profile=sunday') || true, 'chat ready');
   await panel.getByPlaceholder(/Message Sunday/).waitFor();
   assert.match(await panel.locator('body').innerText(), /Message Sunday|All Projects/);
 

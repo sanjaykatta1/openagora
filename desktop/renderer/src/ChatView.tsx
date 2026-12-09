@@ -16,7 +16,7 @@ import {
   type ProjectInfo,
   type SundayStatus,
 } from "./api";
-import { clientName } from "./Confirm";
+import { AgentConfirm, clientName } from "./Confirm";
 import { Markdown } from "./Markdown";
 import { dashboardUrl } from "./Sunday";
 import { DESK_MAX_BYTES, DESK_MAX_FILES, useNotify } from "./ui";
@@ -223,21 +223,26 @@ function AcpPermissionCard({
       </div>
       <pre className="code approval-msg">{detail}</pre>
       <div className="approval-actions">
-        {request.options.map((opt) => {
-          const isDeny = opt.kind.startsWith("reject") || opt.optionId.startsWith("deny");
-          const isAllowPrimary = opt.optionId === "allow_once";
-          return (
-            <button
-              key={opt.optionId}
-              ref={opt.optionId === "deny" ? deny : undefined}
-              type="button"
-              className={isAllowPrimary ? "btn primary" : isDeny ? "btn" : "btn"}
-              onClick={() => onAnswer(opt.optionId)}
-            >
-              {opt.name}
-            </button>
-          );
-        })}
+        {(() => {
+          const denyOptId =
+            request.options.find((opt) => opt.kind.startsWith("reject") || opt.optionId.startsWith("deny"))?.optionId
+            ?? request.options.find((opt) => !opt.kind.startsWith("allow"))?.optionId;
+          return request.options.map((opt) => {
+            const isDeny = opt.kind.startsWith("reject") || opt.optionId.startsWith("deny");
+            const isAllowPrimary = opt.optionId === "allow_once";
+            return (
+              <button
+                key={opt.optionId}
+                ref={opt.optionId === denyOptId ? deny : undefined}
+                type="button"
+                className={isAllowPrimary ? "btn primary" : isDeny ? "btn" : "btn"}
+                onClick={() => onAnswer(opt.optionId)}
+              >
+                {opt.name}
+              </button>
+            );
+          });
+        })()}
       </div>
     </div>
   );
@@ -288,6 +293,7 @@ export function ChatView(props: ChatViewProps) {
   const [briefContext, setBriefContext] = useState<{ project: string; text: string } | null>(null);
 
   const replayingRef = useRef(false);
+  const initGenRef = useRef(0);
   const activeSessionRef = useRef<string | null>(null);
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -317,7 +323,7 @@ export function ChatView(props: ChatViewProps) {
     void bridge.acp.status().then(setAcpStatus).catch(() => {});
     const offStatus = bridge.acp.onStatus(setAcpStatus);
     const offPerm = bridge.acp.onPermission((req) => {
-      setAcpPermissions((prev) => [...prev, req]);
+      setAcpPermissions((prev) => (prev.some((p) => p.requestId === req.requestId) ? prev : [...prev, req]));
     });
     const offPermDone = bridge.acp.onPermissionDone((id) => {
       setAcpPermissions((prev) => prev.filter((p) => p.requestId !== id));
@@ -473,13 +479,17 @@ export function ChatView(props: ChatViewProps) {
 
   const initSessionForWorkspace = useCallback(async (forceNew = false) => {
     if (!bridge?.acp || status?.setup !== "ready") return;
+    const gen = ++initGenRef.current;
     setLoadingSession(true);
     try {
       const st = await bridge.acp.start();
+      if (gen !== initGenRef.current) return;
       setAcpStatus(st);
       if (st.state !== "ready") return;
       const cwd = await workspaceCwd();
+      if (gen !== initGenRef.current) return;
       const listed = await bridge.acp.listSessions(cwd).catch(() => ({ sessions: [] as AcpSessionInfo[] }));
+      if (gen !== initGenRef.current) return;
       setSessionList(listed.sessions ?? []);
 
       const key = projectKey(project);
@@ -496,6 +506,7 @@ export function ChatView(props: ChatViewProps) {
         replayingRef.current = true;
         try {
           const loaded = await bridge.acp.loadSession(matchingExisting, cwd);
+          if (gen !== initGenRef.current) return;
           if (loaded) {
             applySessionMeta({ ...loaded, sessionId: matchingExisting });
             setMessages((prev) => prev.map((m) => ({ ...m, streaming: false })));
@@ -503,11 +514,12 @@ export function ChatView(props: ChatViewProps) {
             return;
           }
         } finally {
-          replayingRef.current = false;
+          if (gen === initGenRef.current) replayingRef.current = false;
         }
       }
 
       const created = await bridge.acp.newSession(cwd);
+      if (gen !== initGenRef.current) return;
       setMessages([]);
       applySessionMeta(created);
       saveSessionForKey(key, created.sessionId);
@@ -515,7 +527,7 @@ export function ChatView(props: ChatViewProps) {
     } catch {
       // Status event carries error details for fallback UI.
     } finally {
-      setLoadingSession(false);
+      if (gen === initGenRef.current) setLoadingSession(false);
     }
   }, [applySessionMeta, project, status?.setup, workspaceCwd]);
 
@@ -525,28 +537,42 @@ export function ChatView(props: ChatViewProps) {
     void initSessionForWorkspace(false);
   }, [initSessionForWorkspace]);
 
+  const visiblePermissions = useMemo(
+    () => acpPermissions.filter((req) => !req.sessionId || (sessionId !== null && req.sessionId === sessionId)),
+    [acpPermissions, sessionId],
+  );
+
   // Smooth auto-scroll on new messages or inline permissions.
   useEffect(() => {
     scrollEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
-  }, [messages.length, acpPermissions.length, asks.length]);
+  }, [messages.length, visiblePermissions.length, asks.length]);
 
   const switchSession = async (targetSessionId: string) => {
     if (!bridge?.acp || !targetSessionId || targetSessionId === sessionId) return;
+    const gen = ++initGenRef.current;
     setLoadingSession(true);
     try {
       const cwd = await workspaceCwd();
+      if (gen !== initGenRef.current) return;
       setMessages([]);
       activeSessionRef.current = targetSessionId;
       replayingRef.current = true;
       const loaded = await bridge.acp.loadSession(targetSessionId, cwd);
+      if (gen !== initGenRef.current) return;
       if (loaded) {
         applySessionMeta({ ...loaded, sessionId: targetSessionId });
         saveSessionForKey(projectKey(project), targetSessionId);
       }
+    } catch (e) {
+      if (gen === initGenRef.current) {
+        setMessages((prev) => [...prev, { id: `err-${Date.now()}`, role: "assistant", text: `Error: ${errorText(e)}` }]);
+      }
     } finally {
-      replayingRef.current = false;
-      setMessages((prev) => prev.map((m) => ({ ...m, streaming: false })));
-      setLoadingSession(false);
+      if (gen === initGenRef.current) {
+        replayingRef.current = false;
+        setMessages((prev) => prev.map((m) => ({ ...m, streaming: false })));
+        setLoadingSession(false);
+      }
     }
   };
 
@@ -626,15 +652,6 @@ export function ChatView(props: ChatViewProps) {
     const trimmed = draft.trim();
     if ((!trimmed && chips.length === 0) || !bridge?.acp || busyTurn) return;
 
-    let sid = sessionId;
-    if (!sid) {
-      const cwd = await workspaceCwd();
-      const created = await bridge.acp.newSession(cwd);
-      applySessionMeta(created);
-      saveSessionForKey(projectKey(project), created.sessionId);
-      sid = created.sessionId;
-    }
-
     const chipHeaderLines = chips.map((c) => {
       if (c.kind === "screen") return "[Reference @screen: check current desk items / active window screenshot if needed]";
       if (c.kind === "project") {
@@ -660,6 +677,14 @@ export function ChatView(props: ChatViewProps) {
     ]);
 
     try {
+      let sid = sessionId;
+      if (!sid) {
+        const cwd = await workspaceCwd();
+        const created = await bridge.acp.newSession(cwd);
+        applySessionMeta(created);
+        saveSessionForKey(projectKey(project), created.sessionId);
+        sid = created.sessionId;
+      }
       const blocks: AcpContentBlock[] = [{ type: "text", text: outgoingText }];
       await bridge.acp.prompt(sid, blocks);
     } catch (e) {
@@ -689,6 +714,38 @@ export function ChatView(props: ChatViewProps) {
           </span>
         </div>
         <webview src={dashboardFallbackUrl} partition="persist:sunday" className="webview" />
+        {asks.length > 0 && (
+          <AgentConfirm
+            key={asks[0].id}
+            request={asks[0]}
+            waiting={asks.length - 1}
+            onAnswer={(allowed, choice) => onAnswerAsk(asks[0].id, allowed, choice)}
+          />
+        )}
+        {asks.length === 0 && visiblePermissions.length > 0 && (
+          <dialog
+            className="modal"
+            ref={(el) => {
+              if (el && !el.open) el.showModal();
+            }}
+            onCancel={(e) => {
+              e.preventDefault();
+              const req = visiblePermissions[0];
+              setAcpPermissions((prev) => prev.filter((p) => p.requestId !== req.requestId));
+              void bridge?.acp.answerPermission(req.requestId, null);
+            }}
+          >
+            <AcpPermissionCard
+              key={visiblePermissions[0].requestId}
+              request={visiblePermissions[0]}
+              onAnswer={(optionId) => {
+                const req = visiblePermissions[0];
+                setAcpPermissions((prev) => prev.filter((p) => p.requestId !== req.requestId));
+                void bridge?.acp.answerPermission(req.requestId, optionId);
+              }}
+            />
+          </dialog>
+        )}
       </div>
     );
   }
@@ -944,7 +1001,7 @@ export function ChatView(props: ChatViewProps) {
           </div>
         ))}
 
-        {acpPermissions.map((req) => (
+        {visiblePermissions.map((req) => (
           <AcpPermissionCard
             key={req.requestId}
             request={req}

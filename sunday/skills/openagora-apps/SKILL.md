@@ -1,21 +1,20 @@
 ---
 name: openagora-apps
-description: Find, install, start, open, update and remove apps from the OpenAgora store for the user, always with their confirmation.
-version: 1.0.0
+description: "OpenAgora app store: find, install, open, update and remove apps, always with the user's confirmation."
+version: 1.1.0
 author: OpenAgora
 license: MIT
 metadata:
   hermes:
     category: openagora
     tags: [openagora, apps, store]
-    requires_tools: [mcp__openagora__store_search]
 ---
 
 # Apps from the OpenAgora store
 
 OpenAgora installs open-source apps from their official sources and shows each
 one in its own tab. You manage them with the tools of the `openagora` MCP server
-(in Hermes they are named `mcp__openagora__<tool>`):
+(in Hermes they are named `mcp__openagora__<tool>`; when they aren't in your tool list, Hermes deferred them, so load them with `tool_describe` and run them with `tool_call`):
 
 | Tool | Use it to |
 |---|---|

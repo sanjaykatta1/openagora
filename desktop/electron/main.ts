@@ -12,6 +12,7 @@ import { registerUpdater } from "./updater";
 import { commandDirectories, launchAgent } from "./agent-launcher";
 import { EngineLink, parseBackground, type BackgroundState, type ConfirmAnswer, type ConfirmRequest, type Picture } from "./engine-link";
 import { capture, mayCapture, screenAccess } from "./capture";
+import { appMenuTemplate, pagePermission } from "./lockdown";
 import { readDesktopSettings, saveDesktopSettings, type DesktopSettings } from "./desktop-settings";
 import { TRAY_ICON } from "./tray-icon";
 import { windowIcon } from "./app-icon";
@@ -841,14 +842,16 @@ function createWindow(): BrowserWindow {
 // No page in OpenAgora (its own, apps' tabs, Sunday's chat) gets the camera,
 // the microphone or the screen: OpenAgora captures windows only for the
 // engine, after the user allowed it, through its own hidden capture page.
-// Everything else stays as Electron has it.
+// Other permissions follow pagePermission: only what an app needs to work.
 const MEDIA_PERMISSIONS = new Set(["media", "display-capture"]);
 
 function lockDown(ses: Electron.Session): void {
   ses.setPermissionRequestHandler((contents, permission, callback, details) =>
-    callback(!MEDIA_PERMISSIONS.has(permission) || mayCapture(contents, details.requestingUrl)));
+    callback(MEDIA_PERMISSIONS.has(permission)
+      ? mayCapture(contents, details.requestingUrl)
+      : pagePermission(permission, "externalURL" in details ? details.externalURL : undefined)));
   ses.setPermissionCheckHandler((contents, permission, _origin, details) =>
-    !MEDIA_PERMISSIONS.has(permission) || mayCapture(contents, details.requestingUrl));
+    MEDIA_PERMISSIONS.has(permission) ? mayCapture(contents, details.requestingUrl) : pagePermission(permission));
 }
 app.on("session-created", lockDown);
 
@@ -890,6 +893,8 @@ if (!app.requestSingleInstanceLock()) {
       website: "https://github.com/sanjaykatta1/openagora",
     });
     lockDown(session.defaultSession);
+    const menu = appMenuTemplate(process.platform, app.isPackaged);
+    Menu.setApplicationMenu(menu ? Menu.buildFromTemplate(menu) : null);
     settings = readDesktopSettings(app.getPath("userData"));
     configureTabs({
       main: () => (mainWin && !mainWin.isDestroyed() ? mainWin : null),

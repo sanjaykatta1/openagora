@@ -354,13 +354,33 @@ fn connecting_sunday_uses_hermess_own_config_command_on_sundays_profile_only() {
         read("skills.external_dirs"),
         json!([skills.display().to_string()])
     );
-    let skill = std::fs::read_to_string(skills.join("openagora/openagora-apps/SKILL.md")).unwrap();
-    assert!(skill.contains("requires_tools: [mcp__openagora__store_search]"));
-    let desk = std::fs::read_to_string(skills.join("openagora/openagora-desk/SKILL.md")).unwrap();
-    assert!(desk.contains("requires_tools: [mcp__openagora__capture_window]"));
-    let handoff =
-        std::fs::read_to_string(skills.join("openagora/openagora-handoff/SKILL.md")).unwrap();
-    assert!(handoff.contains("requires_tools: [mcp__openagora__send_to]"));
+    // Hermes defers MCP tools behind tool_search and hides any skill whose
+    // `requires_tools` names a deferred tool, so the skills must not gate on
+    // OpenAgora's tools. Hermes 1.0 also cuts index descriptions to 60
+    // characters, so each must say what it is for within them.
+    for (name, tool) in [
+        ("openagora-apps", "store_search"),
+        ("openagora-desk", "capture_window"),
+        ("openagora-handoff", "send_to"),
+        ("openagora-memory", "coding_activity"),
+    ] {
+        let text =
+            std::fs::read_to_string(skills.join(format!("openagora/{name}/SKILL.md"))).unwrap();
+        assert!(!text.contains("requires_tools"), "{name} gates on a tool");
+        assert!(text.contains(tool), "{name} no longer mentions {tool}");
+        assert!(
+            text.contains("tool_call"),
+            "{name} doesn't say how to reach deferred tools"
+        );
+        let fields = validate_skill_frontmatter(&text)
+            .unwrap_or_else(|e| panic!("{name} has invalid YAML frontmatter: {e}"));
+        let description = fields
+            .iter()
+            .find_map(|(k, v)| (k == "description").then_some(v.as_str()))
+            .unwrap_or_else(|| panic!("{name} missing description"));
+        let head: String = description.chars().take(60).collect();
+        assert!(head.contains("OpenAgora"), "{name}: {head:?}");
+    }
     assert_eq!(env.json(&["sunday", "status", "--json"])["connected"], true);
     // Connecting twice changes nothing more.
     env.ok(&["sunday", "connect", "--yes"]);
@@ -412,4 +432,279 @@ fn the_engine_service_starts_once_and_stops() {
     assert_eq!(replaced["version"], env!("CARGO_PKG_VERSION"));
     assert!(env.ok(&["daemon", "stop"]).contains("Stopped"));
     assert_eq!(env.ok(&["daemon", "status", "--json"]).trim(), "null");
+}
+
+fn check_quoted_trailing(rest: &str, raw: &str) -> Result<(), String> {
+    let trimmed = rest.trim_start();
+    if !trimmed.is_empty() && !(rest.starts_with(char::is_whitespace) && trimmed.starts_with('#')) {
+        return Err(format!(
+            "unexpected trailing text after quoted scalar {raw:?}"
+        ));
+    }
+    Ok(())
+}
+
+fn parse_double_quoted(raw: &str) -> Result<String, String> {
+    let mut chars = raw.chars();
+    if chars.next() != Some('"') {
+        return Err(format!("expected opening quote in {raw:?}"));
+    }
+    let mut out = String::new();
+    let mut closed = false;
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => {
+                let esc = chars
+                    .next()
+                    .ok_or_else(|| format!("unterminated escape in {raw:?}"))?;
+                out.push(match esc {
+                    'n' => '\n',
+                    'r' => '\r',
+                    't' => '\t',
+                    '\\' => '\\',
+                    '"' => '"',
+                    other => other,
+                });
+            }
+            '"' => {
+                closed = true;
+                break;
+            }
+            other => out.push(other),
+        }
+    }
+    if !closed {
+        return Err(format!("unterminated double-quoted scalar {raw:?}"));
+    }
+    let rest: String = chars.collect();
+    check_quoted_trailing(&rest, raw)?;
+    Ok(out)
+}
+
+fn parse_single_quoted(raw: &str) -> Result<String, String> {
+    let mut chars = raw.chars().peekable();
+    if chars.next() != Some('\'') {
+        return Err(format!("expected opening quote in {raw:?}"));
+    }
+    let mut out = String::new();
+    let mut closed = false;
+    while let Some(ch) = chars.next() {
+        if ch == '\'' {
+            if chars.peek() == Some(&'\'') {
+                chars.next();
+                out.push('\'');
+            } else {
+                closed = true;
+                break;
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    if !closed {
+        return Err(format!("unterminated single-quoted scalar {raw:?}"));
+    }
+    let rest: String = chars.collect();
+    check_quoted_trailing(&rest, raw)?;
+    Ok(out)
+}
+
+fn validate_plain_scalar(raw: &str) -> Result<String, String> {
+    if raw.contains(": ") || raw.contains(":\t") || raw.ends_with(':') {
+        return Err(format!(
+            "unquoted ':' in YAML scalar (quote the value): {raw:?}"
+        ));
+    }
+    if raw.starts_with([
+        '&', '*', '!', '%', '@', '`', '[', '{', '}', ']', '|', '>', '#',
+    ]) || raw.starts_with("- ")
+        || raw.starts_with("? ")
+    {
+        return Err(format!(
+            "unquoted YAML indicator in scalar (quote the value): {raw:?}"
+        ));
+    }
+    Ok(raw.to_string())
+}
+
+fn parse_scalar(raw: &str) -> Result<String, String> {
+    if raw.starts_with('"') {
+        parse_double_quoted(raw)
+    } else if raw.starts_with('\'') {
+        parse_single_quoted(raw)
+    } else {
+        validate_plain_scalar(raw)
+    }
+}
+
+fn validate_flow_sequence(raw: &str) -> Result<(), String> {
+    let rest = raw
+        .strip_prefix('[')
+        .ok_or_else(|| format!("expected '[' in {raw:?}"))?;
+    let mut items = Vec::new();
+    let mut start = 0;
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    let mut end_idx = None;
+    let mut chars = rest.char_indices().peekable();
+    while let Some((idx, ch)) = chars.next() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if ch == '\'' {
+                if chars.peek().is_some_and(|(_, next)| *next == '\'') {
+                    chars.next();
+                } else {
+                    in_single = false;
+                }
+            }
+        } else {
+            match ch {
+                '"' => in_double = true,
+                '\'' => in_single = true,
+                ',' => {
+                    items.push(rest[start..idx].trim());
+                    start = idx + 1;
+                }
+                ']' => {
+                    items.push(rest[start..idx].trim());
+                    end_idx = Some(idx);
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+    let Some(end) = end_idx else {
+        return Err(format!("unterminated flow sequence {raw:?}"));
+    };
+    check_quoted_trailing(&rest[end + 1..], raw)?;
+    if items == [""] {
+        return Ok(());
+    }
+    for item in items {
+        if item.is_empty() {
+            return Err(format!("empty item in flow sequence {raw:?}"));
+        }
+        parse_scalar(item)?;
+    }
+    Ok(())
+}
+
+/// Validates that `SKILL.md` YAML frontmatter will parse under strict YAML
+/// loaders (such as PyYAML's `safe_load`), catching unquoted `: ` in scalars.
+fn validate_skill_frontmatter(text: &str) -> Result<Vec<(String, String)>, String> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut lines = text.lines();
+    if lines.next().map(str::trim_end) != Some("---") {
+        return Err("missing opening YAML frontmatter '---'".into());
+    }
+    let mut fields = Vec::new();
+    let mut closed = false;
+    for line in lines {
+        if line.trim_end() == "---" {
+            closed = true;
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some((key, rest)) = trimmed.split_once(':') else {
+            return Err(format!(
+                "expected 'key: value' in frontmatter line {line:?}"
+            ));
+        };
+        if key.is_empty() || key.contains(char::is_whitespace) {
+            return Err(format!("invalid frontmatter key in line {line:?}"));
+        }
+        if !rest.is_empty() && !rest.starts_with([' ', '\t']) {
+            return Err(format!(
+                "missing space after ':' in frontmatter line {line:?}"
+            ));
+        }
+        let raw_val = rest.trim();
+        let value = if raw_val.is_empty() {
+            String::new()
+        } else if raw_val.starts_with('[') {
+            validate_flow_sequence(raw_val)?;
+            raw_val.to_string()
+        } else {
+            parse_scalar(raw_val)?
+        };
+        fields.push((key.to_string(), value));
+    }
+    if !closed {
+        return Err("missing closing YAML frontmatter '---'".into());
+    }
+    Ok(fields)
+}
+
+#[test]
+fn skill_frontmatter_rejects_unquoted_colon_space() {
+    let bad_description = "\
+---
+name: openagora-apps
+description: OpenAgora app store: find, install, open.
+---
+Body
+";
+    assert!(validate_skill_frontmatter(bad_description).is_err());
+
+    let bad_trailing_colon = "\
+---
+name: openagora-apps
+description: OpenAgora app store:
+---
+Body
+";
+    assert!(validate_skill_frontmatter(bad_trailing_colon).is_err());
+
+    let bad_flow_item = "\
+---
+name: openagora-apps
+description: \"OpenAgora app store: find\"
+metadata:
+  hermes:
+    tags: [openagora, apps: store]
+---
+Body
+";
+    assert!(validate_skill_frontmatter(bad_flow_item).is_err());
+
+    let bad_quotes = "\
+---
+name: openagora-apps
+description: \"unclosed
+---
+Body
+";
+    assert!(validate_skill_frontmatter(bad_quotes).is_err());
+
+    let valid = "\
+---
+name: openagora-apps
+description: \"OpenAgora app store: find, install, open.\"
+homepage: https://example.com
+metadata:
+  hermes:
+    tags: [openagora, apps, store]
+---
+Body
+";
+    let fields = validate_skill_frontmatter(valid).unwrap();
+    assert_eq!(
+        fields
+            .iter()
+            .find(|(k, _)| k == "description")
+            .map(|(_, v)| v.as_str()),
+        Some("OpenAgora app store: find, install, open.")
+    );
 }

@@ -1,6 +1,6 @@
 ---
 name: openagora-handoff
-description: Hand off to coding agents via OpenAgora: Claude Code, Codex, T3 Code, OpenCode and others; send screenshots, text, links and files, start tasks there and report back.
+description: "Hand off to coding agents via OpenAgora: Claude Code, Codex, T3 Code, OpenCode and others; send screenshots, text, links and files, start tasks there and report back."
 version: 1.3.0
 author: OpenAgora
 license: MIT

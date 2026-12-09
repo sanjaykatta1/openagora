@@ -1,6 +1,6 @@
 ---
 name: openagora-apps
-description: OpenAgora app store: find, install, open, update and remove apps, always with the user's confirmation.
+description: "OpenAgora app store: find, install, open, update and remove apps, always with the user's confirmation."
 version: 1.1.0
 author: OpenAgora
 license: MIT

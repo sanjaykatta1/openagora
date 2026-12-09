@@ -1,6 +1,6 @@
 ---
 name: openagora-desk
-description: See the user's screen in any app via OpenAgora: shortcut, captures and desk, only for apps the user allowed.
+description: "See the user's screen in any app via OpenAgora: shortcut, captures and desk, only for apps the user allowed."
 version: 1.3.0
 author: OpenAgora
 license: MIT

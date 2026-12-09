@@ -41,7 +41,8 @@ pub fn latest_release(repo: &str) -> Result<Release> {
     let config = env::var("GITHUB_TOKEN")
         .ok()
         .filter(|t| !t.is_empty())
-        .map(|token| auth_config(&token));
+        .map(|token| auth_config(&token))
+        .transpose()?;
     let body = curl_with(&args, config.as_deref())
         .with_context(|| format!("looking up the latest release of {repo}"))?;
     let json: serde_json::Value =
@@ -119,9 +120,12 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 /// A curl config (read with `-K -`) that sends `token` as a bearer token.
-fn auth_config(token: &str) -> String {
+fn auth_config(token: &str) -> Result<String> {
+    if token.chars().any(char::is_control) {
+        bail!("GITHUB_TOKEN contains invalid control characters");
+    }
     let escaped = token.replace('\\', "\\\\").replace('"', "\\\"");
-    format!("header = \"Authorization: Bearer {escaped}\"\n")
+    Ok(format!("header = \"Authorization: Bearer {escaped}\"\n"))
 }
 
 fn curl(args: &[String]) -> Result<Vec<u8>> {
@@ -135,6 +139,8 @@ fn curl_with(args: &[String], config: Option<&str>) -> Result<Vec<u8>> {
     cmd.args(["-fsSL", "--retry", "2"]);
     if config.is_some() {
         cmd.args(["-K", "-"]).stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
     }
     let mut child = cmd
         .args(args)
@@ -180,9 +186,26 @@ mod tests {
     #[test]
     fn auth_config_escapes_the_token() {
         assert_eq!(
-            auth_config(r#"ab"c\d"#),
+            auth_config(r#"ab"c\d"#).unwrap(),
             "header = \"Authorization: Bearer ab\\\"c\\\\d\"\n"
         );
+    }
+
+    #[test]
+    fn auth_config_rejects_control_characters() {
+        for bad in [
+            "tok\nen",
+            "tok\ren",
+            "tok\r\nX-Evil: 1",
+            "tok\0en",
+            "tok\ten",
+            "tok\x7fen",
+        ] {
+            let err = auth_config(bad).unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(msg.contains("control characters"), "{msg}");
+            assert!(!msg.contains("tok"), "error leaked token: {msg}");
+        }
     }
 
     #[test]

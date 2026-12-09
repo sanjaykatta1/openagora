@@ -1,6 +1,6 @@
 ---
 name: openagora-memory
-description: Recall the user's coding-agent sessions via OpenAgora (Claude Code, Codex, OpenCode, T3 Code) and remember their decisions across apps and sessions.
+description: "Recall the user's coding-agent sessions via OpenAgora (Claude Code, Codex, OpenCode, T3 Code) and remember their decisions across apps and sessions."
 version: 1.1.0
 author: OpenAgora
 license: MIT

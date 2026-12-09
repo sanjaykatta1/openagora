@@ -809,15 +809,20 @@ impl Destination for T3 {
                 out.push_str(&format!("{heading}:\n{}\n", lines.join("\n")));
             }
         }
-        if out.len() > MAX_RESULT {
-            let cut: String = out.chars().take(MAX_RESULT).collect();
-            out = format!("{cut}\n[Shortened: read the rest in {}.]", self.name);
-        }
+        out = shorten_result(out, &self.name);
         Ok(if out.trim().is_empty() {
             "Nothing yet.".into()
         } else {
             out
         })
+    }
+}
+
+fn shorten_result(out: String, name: &str) -> String {
+    if let Some((cut, _)) = out.char_indices().nth(MAX_RESULT) {
+        format!("{}\n[Shortened: read the rest in {name}.]", &out[..cut])
+    } else {
+        out
     }
 }
 
@@ -940,6 +945,14 @@ fn thread_session(thread: &Value, project: Option<String>) -> Option<sessions::S
     })
 }
 
+fn project_label(id: &str, title: &str) -> String {
+    if title.is_empty() {
+        id.to_string()
+    } else {
+        title.to_string()
+    }
+}
+
 impl T3 {
     /// A thread's messages, the newest `limit` of them.
     fn messages(&self, thread: &str, limit: u32) -> Result<Value> {
@@ -948,6 +961,15 @@ impl T3 {
             json!({"threadId": thread, "view": "messages", "limit": limit, "maxCharsPerItem": 4000}),
             Duration::from_secs(60),
         )
+    }
+
+    fn project_name(&self, id: &str) -> String {
+        let title = self
+            .projects()
+            .ok()
+            .and_then(|list| list.into_iter().find(|(pid, _)| pid == id).map(|(_, t)| t))
+            .unwrap_or_default();
+        project_label(id, &title)
     }
 }
 
@@ -968,11 +990,7 @@ impl sessions::Reader for T3 {
                 json!({"projectId": project, "limit": 100}),
                 Duration::from_secs(30),
             )?;
-            let project_name = Some(if title.is_empty() {
-                project.clone()
-            } else {
-                title
-            });
+            let project_name = Some(project_label(&project, &title));
             for thread in listed["threads"].as_array().into_iter().flatten() {
                 if thread["relationshipToParent"] == "subagent" {
                     continue;
@@ -996,7 +1014,9 @@ impl sessions::Reader for T3 {
             Err(e) if format!("{e:#}").contains("not found") => return Ok(None),
             Err(e) => return Err(e),
         };
-        let project = read["thread"]["projectId"].as_str().map(str::to_string);
+        let project = read["thread"]["projectId"]
+            .as_str()
+            .map(|pid| self.project_name(pid));
         Ok(thread_session(&read["thread"], project).map(|mut session| {
             session.turns = turns(&read["items"]);
             session
@@ -1142,5 +1162,23 @@ mod tests {
         assert!(passed[1].get("outputSchema").is_none());
         assert!(reads(&tools[0]));
         assert!(!reads(&tools[1]));
+    }
+
+    #[test]
+    fn shortens_by_chars_not_bytes_and_formats_project_label() {
+        let exact = "é".repeat(MAX_RESULT);
+        assert!(exact.len() > MAX_RESULT);
+        assert_eq!(shorten_result(exact.clone(), "T3 Code"), exact);
+
+        let over = "é".repeat(MAX_RESULT + 5);
+        let shortened = shorten_result(over, "T3 Code");
+        assert!(shortened.contains("Shortened: read the rest in T3 Code."));
+        assert_eq!(
+            shortened.lines().next().unwrap().chars().count(),
+            MAX_RESULT
+        );
+
+        assert_eq!(project_label("proj-1", "OpenAgora"), "OpenAgora");
+        assert_eq!(project_label("proj-1", ""), "proj-1");
     }
 }

@@ -308,6 +308,7 @@ export interface Bridge {
   onConfirm(callback: (request: ConfirmRequest) => void): () => void;
   onConfirmDone(callback: (id: string) => void): () => void;
   onOpenApp(callback: (id: string) => void): () => void;
+  onDialogEscape(callback: () => void): () => void;
   /** App tabs. OpenAgora's main process owns each app's page; this page only
    *  says where it shows one, so a tab can pop out and back without reloading. */
   tabs: {

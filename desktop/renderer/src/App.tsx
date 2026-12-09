@@ -36,8 +36,7 @@ export function App() {
   const [askingConnect, setAskingConnect] = useState(false);
   const [sunday, setSunday] = useState<SundayStatus | null>(null);
   const [sundayError, setSundayError] = useState<string | null>(null);
-  const [dashboardRoute, setDashboardRoute] = useState("/");
-  const [dashboardNav, setDashboardNav] = useState(0);
+  const [dashboardNav, setDashboardNav] = useState({ route: "/", seq: 0 });
   const [asks, setAsks] = useState<ConfirmRequest[]>([]);
   const [background, setBackground] = useState<BackgroundState | null>(null);
 
@@ -149,8 +148,15 @@ export function App() {
   // Background mode shows in the sidebar while it's on (and in the tray).
   useEffect(() => {
     if (!bridge) return;
-    void bridge.background.indicator().then(setBackground, () => {});
-    return bridge.background.onState(setBackground);
+    let sawEvent = false;
+    const off = bridge.background.onState((next) => {
+      sawEvent = true;
+      setBackground(next);
+    });
+    void bridge.background.indicator().then((s) => {
+      if (!sawEvent) setBackground((cur) => cur ?? s);
+    }, () => {});
+    return off;
   }, []);
 
   // Apps popped out into their own windows outlive the main window: a main
@@ -165,7 +171,7 @@ export function App() {
     if (!bridge) return;
     const agent = app.role === "agent";
     setBusy((b) => ({ ...b, [app.id]: verb }));
-    if (action === "install") setProgress((p) => ({ ...p, [app.id]: [] }));
+    if (action === "install" || action === "updateApp" || action === "uninstall") setProgress((p) => ({ ...p, [app.id]: [] }));
     if (agent) setSundayError(null);
     let result: EngineResult;
     try {
@@ -208,7 +214,7 @@ export function App() {
       return;
     }
     // A new profile has no model yet: Hermes's own setup comes first.
-    setDashboardRoute(choice === "default" || choice === "fresh" ? "/models" : "/");
+    setDashboardNav((prev) => ({ route: choice === "default" || choice === "fresh" ? "/models" : "/", seq: prev.seq + 1 }));
     if (agentListing) await act(agentListing, "start", "Starting Sunday…");
   };
 
@@ -232,19 +238,17 @@ export function App() {
     if (route === "/memory-wiki" && stage === "running") {
       await bridge?.sundayRescanPlugins().catch(() => {});
     }
-    setDashboardRoute(route);
-    setDashboardNav((n) => n + 1);
+    setDashboardNav((prev) => ({ route, seq: prev.seq + 1 }));
     setView({ kind: "sunday" });
     if (stage === "start" && agentListing) await act(agentListing, "start", "Starting Sunday…");
   };
 
   const handleWikiChange = (enabled: boolean) => {
-    if (!enabled && dashboardRoute === "/memory-wiki") {
-      setDashboardRoute("/");
-    }
-    if (stage === "running") {
-      setDashboardNav((n) => n + 1);
-    }
+    setDashboardNav((prev) => {
+      const nextRoute = !enabled && prev.route === "/memory-wiki" ? "/" : prev.route;
+      if (stage === "running") return { route: nextRoute, seq: prev.seq + 1 };
+      return nextRoute === prev.route ? prev : { ...prev, route: nextRoute };
+    });
   };
 
   if (!preferences) return null;
@@ -304,7 +308,7 @@ export function App() {
 
           {view.kind === "sunday" && (
             <SundayHome status={sunday} error={sundayError} listing={agentListing} chosen={chosen} decided={preferences.completed}
-              busy={busy[SUNDAY_ID]}
+              busy={busy[SUNDAY_ID]} progress={progress[SUNDAY_ID]}
               onChoose={() => void saveAgent(SUNDAY_ID)}
               onDecline={() => void saveAgent(null)}
               onInstall={() => agentListing && setInstalling(agentListing)}
@@ -321,6 +325,7 @@ export function App() {
               onWikiChange={handleWikiChange}
               onStopUsing={() => void saveAgent(null)}
               onRemove={() => agentListing && void act(agentListing, "uninstall", "Removing Sunday…")}
+              background={background}
               onBackground={setBackground} />
           )}
 
@@ -338,8 +343,8 @@ export function App() {
 
           {/* Sunday's dashboard stays loaded while you look at other pages. */}
           {sunday && stage === "running" && (
-            <SundayDashboard key={`${sunday.pid}`} status={sunday} visible={showingDashboard} route={dashboardRoute} nav={dashboardNav}
-              busy={busy[SUNDAY_ID]} onConnect={() => setAskingConnect(true)} />
+            <SundayDashboard key={`${sunday.pid}`} status={sunday} visible={showingDashboard} route={dashboardNav.route}
+              routeSeq={dashboardNav.seq} busy={busy[SUNDAY_ID]} onConnect={() => setAskingConnect(true)} />
           )}
 
           {tabs.map((id) => {

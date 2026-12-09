@@ -33,6 +33,7 @@ export function Settings(props: {
   onWikiChange?: (enabled: boolean) => void;
   onStopUsing: () => void;
   onRemove: () => void;
+  background: BackgroundState | null;
   onBackground: (state: BackgroundState) => void;
 }) {
   const tabs = TABS.filter((t) => props.sunday || !t.sunday);
@@ -43,7 +44,7 @@ export function Settings(props: {
       onOpenPage={props.onOpenPage} onStopUsing={props.onStopUsing} onRemove={props.onRemove} />,
     privacy: () => <PrivacySettings />,
     agents: () => <CodingAgentsSettings apps={props.apps} />,
-    memory: () => <MemorySettings onBackground={props.onBackground} onOpenPage={props.onOpenPage} onWikiChange={props.onWikiChange} />,
+    memory: () => <MemorySettings background={props.background} onBackground={props.onBackground} onOpenPage={props.onOpenPage} onWikiChange={props.onWikiChange} />,
     activity: () => <ActivitySettings />,
   };
   return (

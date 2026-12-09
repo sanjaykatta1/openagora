@@ -111,19 +111,33 @@ pub fn install_stable_exe(paths: &Paths) -> Result<PathBuf> {
     }
     let dir = target.parent().context("no folder for the engine copy")?;
     std::fs::create_dir_all(dir)?;
-    let fresh = target.with_extension("new");
-    std::fs::write(&fresh, &bytes).with_context(|| format!("writing {}", fresh.display()))?;
+    let _guard = crate::state::lock(&target.with_extension("lock"))?;
+    let fresh = crate::state::unique_tmp(&target, "new");
+    if let Err(e) = std::fs::write(&fresh, &bytes) {
+        let _ = std::fs::remove_file(&fresh);
+        return Err(e).with_context(|| format!("writing {}", fresh.display()));
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&fresh, std::fs::Permissions::from_mode(0o755))?;
+        if let Err(e) = std::fs::set_permissions(&fresh, std::fs::Permissions::from_mode(0o755)) {
+            let _ = std::fs::remove_file(&fresh);
+            return Err(e.into());
+        }
     }
     if std::fs::rename(&fresh, &target).is_err() {
         // Windows can't replace an executable that is running, but it can
         // rename it out of the way.
-        let aside = target.with_extension(format!("old-{}", crate::state::now()));
-        std::fs::rename(&target, &aside)?;
-        std::fs::rename(&fresh, &target)?;
+        let aside = crate::state::unique_tmp(&target, "old-bak");
+        if let Err(e) = std::fs::rename(&target, &aside) {
+            let _ = std::fs::remove_file(&fresh);
+            return Err(e.into());
+        }
+        if let Err(e) = std::fs::rename(&fresh, &target) {
+            let _ = std::fs::rename(&aside, &target);
+            let _ = std::fs::remove_file(&fresh);
+            return Err(e.into());
+        }
     }
     // Copies set aside earlier go once nothing runs them any more.
     if let Ok(entries) = std::fs::read_dir(dir) {

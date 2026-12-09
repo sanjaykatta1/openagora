@@ -9,7 +9,6 @@
 //! ```
 
 use std::path::PathBuf;
-use std::sync::Mutex;
 
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
@@ -17,14 +16,13 @@ use serde::{Deserialize, Serialize};
 use crate::paths::Paths;
 use crate::state;
 
-/// Keeps read-modify-write updates from interleaving within this process.
-static WRITE: Mutex<()> = Mutex::new(());
-
 /// The built-in never-capture list.
 const BUILT_IN: &str = include_str!("never_capture.toml");
 
 /// The type family of screenshots and images.
 pub const IMAGES: &str = "image/*";
+/// The type family of window text read through accessibility or an app tab.
+pub const TEXT: &str = "text/*";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -121,14 +119,19 @@ impl Rule {
     pub fn matches(&self, source: &Source) -> bool {
         let app = normalize(source.app);
         let key = source.key.trim().to_lowercase();
+        let tab_id = key.strip_prefix("openagora:");
         let exe = source
             .exe
             .and_then(|e| e.rsplit(['/', '\\']).next())
             .map(str::to_lowercase);
-        let by_app =
-            self.apps.iter().map(|a| normalize(a)).any(|a| {
-                !a.is_empty() && (a == app || a == key || exe.as_deref() == Some(a.as_str()))
-            });
+        let by_app = self.apps.iter().map(|a| normalize(a)).any(|a| {
+            !a.is_empty()
+                && (a == app
+                    || a == key
+                    || tab_id == Some(a.as_str())
+                    || a.strip_prefix("openagora:") == Some(key.as_str())
+                    || exe.as_deref() == Some(a.as_str()))
+        });
         let by_title = source.title.is_some_and(|title| {
             let title = title.to_lowercase();
             self.titles
@@ -174,7 +177,7 @@ pub fn add_rule(paths: &Paths, rule: Rule) -> Result<()> {
     {
         bail!("a never-capture rule needs an app or words in a window title");
     }
-    let _guard = WRITE.lock().unwrap();
+    let _guard = state::lock(&never_file(paths).with_extension("toml.lock"))?;
     let mut rules = state::read::<Rules>(&never_file(paths))?.unwrap_or_default();
     rules.rules.retain(|r| r.name != rule.name);
     rules.rules.push(rule);
@@ -183,7 +186,7 @@ pub fn add_rule(paths: &Paths, rule: Rule) -> Result<()> {
 
 /// Removes one of the user's own rules. Built-in rules can't be removed.
 pub fn remove_rule(paths: &Paths, name: &str) -> Result<bool> {
-    let _guard = WRITE.lock().unwrap();
+    let _guard = state::lock(&never_file(paths).with_extension("toml.lock"))?;
     let mut rules = state::read::<Rules>(&never_file(paths))?.unwrap_or_default();
     let before = rules.rules.len();
     rules.rules.retain(|r| r.name != name);
@@ -241,7 +244,7 @@ pub fn allowed(
 
 /// Records a grant, replacing one with the same key and scope.
 pub fn grant(paths: &Paths, grant: Grant) -> Result<()> {
-    let _guard = WRITE.lock().unwrap();
+    let _guard = state::lock(&grants_file(paths).with_extension("toml.lock"))?;
     let mut grants = state::read::<Grants>(&grants_file(paths))?.unwrap_or_default();
     grants.grants.retain(|g| {
         !(same_key(
@@ -256,6 +259,32 @@ pub fn grant(paths: &Paths, grant: Grant) -> Result<()> {
     state::write(&grants_file(paths), &grants)
 }
 
+/// Uses up matching "once" grants and returns the consumed grants so a failed
+/// operation can restore the exact scope/family.
+pub fn take_once(
+    paths: &Paths,
+    client: &str,
+    source: &str,
+    destination: &str,
+    family: &str,
+) -> Result<Vec<Grant>> {
+    let _guard = state::lock(&grants_file(paths).with_extension("toml.lock"))?;
+    let mut grants = state::read::<Grants>(&grants_file(paths))?.unwrap_or_default();
+    let mut taken = Vec::new();
+    grants.grants.retain(|g| {
+        if covers(g, client, source, destination, family) && g.scope == Scope::Once {
+            taken.push(g.clone());
+            false
+        } else {
+            true
+        }
+    });
+    if !taken.is_empty() {
+        state::write(&grants_file(paths), &grants)?;
+    }
+    Ok(taken)
+}
+
 /// Uses up a "once" grant. True when there was one to use: of two captures
 /// racing for the same grant, only one gets it.
 pub fn use_once(
@@ -265,17 +294,7 @@ pub fn use_once(
     destination: &str,
     family: &str,
 ) -> Result<bool> {
-    let _guard = WRITE.lock().unwrap();
-    let mut grants = state::read::<Grants>(&grants_file(paths))?.unwrap_or_default();
-    let before = grants.grants.len();
-    grants
-        .grants
-        .retain(|g| !(covers(g, client, source, destination, family) && g.scope == Scope::Once));
-    if grants.grants.len() == before {
-        return Ok(false);
-    }
-    state::write(&grants_file(paths), &grants)?;
-    Ok(true)
+    Ok(!take_once(paths, client, source, destination, family)?.is_empty())
 }
 
 /// Takes back everything allowed for an app (by key or name). Returns how
@@ -292,7 +311,7 @@ pub fn revoke_where(
     client: Option<&str>,
     destination: Option<&str>,
 ) -> Result<usize> {
-    let _guard = WRITE.lock().unwrap();
+    let _guard = state::lock(&grants_file(paths).with_extension("toml.lock"))?;
     let mut grants = state::read::<Grants>(&grants_file(paths))?.unwrap_or_default();
     let before = grants.grants.len();
     let wanted = normalize(app);
@@ -489,5 +508,24 @@ mod tests {
         assert_eq!(allowed("firefox"), Some(Scope::Always));
         assert_eq!(revoke(&paths, "Firefox").unwrap(), 1);
         assert_eq!(allowed("firefox"), None);
+    }
+
+    #[test]
+    fn tab_never_rules_match_id_and_openagora_key_interchangeably() {
+        let rule_by_id = Rule {
+            name: "Notes".into(),
+            apps: vec!["notes".into()],
+            titles: vec![],
+        };
+        assert!(rule_by_id.matches(&source("Web notes", "openagora:notes", None)));
+        assert!(rule_by_id.matches(&source("Web notes", "notes", None)));
+
+        let rule_by_key = Rule {
+            name: "Notes".into(),
+            apps: vec!["openagora:notes".into()],
+            titles: vec![],
+        };
+        assert!(rule_by_key.matches(&source("Web notes", "openagora:notes", None)));
+        assert!(rule_by_key.matches(&source("Web notes", "notes", None)));
     }
 }

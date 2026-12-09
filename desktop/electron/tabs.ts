@@ -168,6 +168,10 @@ export function coverTabs(cover: boolean): void {
   for (const tab of tabs.values()) apply(tab);
 }
 
+export function isCovered(): boolean {
+  return covered;
+}
+
 /** Moves a tab into a window of its own, without reloading it. */
 export function popOut(id: string): void {
   const tab = tabs.get(id);

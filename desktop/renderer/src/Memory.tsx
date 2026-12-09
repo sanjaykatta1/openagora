@@ -19,6 +19,7 @@ interface Asking {
 const DIGEST = "hermes -p sunday -z \"OpenAgora digest…\" -s openagora-memory -t memory,mcp-openagora";
 
 export function MemorySettings(props: {
+  background: BackgroundState | null;
   onBackground: (state: BackgroundState) => void;
   onOpenPage: (route: string) => void;
   onWikiChange?: (enabled: boolean) => void;
@@ -93,7 +94,7 @@ export function MemorySettings(props: {
         {busy && <li className="row muted" role="status">Working…</li>}
       </ul>}
 
-      <BackgroundSettings onChange={props.onBackground} />
+      <BackgroundSettings state={props.background} onChange={props.onBackground} />
 
       {state && state.sessions.length > 0 && <section>
         <h2>Coding sessions Sunday can read</h2>

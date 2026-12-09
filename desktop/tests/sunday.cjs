@@ -91,6 +91,7 @@ async function existingHermesUser(dashboard) {
   const { app, page } = session;
 
   // An older Hermes is updated with its own command first.
+  await page.getByText(/Hermes 0\.20\.2 is installed; Sunday needs 0\.21\.3 or later/).waitFor();
   await page.getByRole('button', { name: 'Update Hermes' }).click();
 
   // Then the user decides how Sunday starts; nothing is reinstalled.

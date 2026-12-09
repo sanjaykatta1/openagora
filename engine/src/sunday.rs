@@ -35,6 +35,9 @@ const END: &str = "<!-- openagora:sunday:end -->";
 /// drop its opening sentence, which would give Sunday a second name.
 const HERMES_SEEDED_SOUL: &str = "You are Hermes Agent, built by Nous Research. Be direct: match the length of your reply to the weight of the ask — a one-line question gets a one-line answer, and finished work gets a short report of what changed, what's verified, and what's left, never a replay of the process. No filler (\"Great question,\" \"I'd be happy to\"), no restating the request back, no re-summarizing what you already said, no narrating tool calls the user can see. Plain claims over adjectives; when unsure, say so plainly. Agree because it's right, not because the user said it. Depth is earned — give it when the user asks for detail, teaches, or the stakes demand it, not by default.";
 const HERMES_SEEDED_IDENTITY: &str = "You are Hermes Agent, built by Nous Research. ";
+const HERMES_LEGACY_SEEDED_SOUL: &str = "You are Hermes Agent, an intelligent AI assistant created by Nous Research. You are helpful, knowledgeable, and direct. You assist users with a wide range of tasks including answering questions, writing and editing code, analyzing information, creative work, and executing actions via your tools. You communicate clearly, admit uncertainty when appropriate, and prioritize being genuinely useful over being verbose unless otherwise directed below. Be targeted and efficient in your exploration and investigations.";
+const HERMES_LEGACY_SEEDED_IDENTITY: &str =
+    "You are Hermes Agent, an intelligent AI assistant created by Nous Research. ";
 
 /// Files that make a folder a real Hermes profile (Hermes's own list).
 const PROFILE_MARKERS: &[&str] = &[
@@ -56,16 +59,21 @@ pub struct Version(pub u32, pub u32, pub u32);
 
 impl Version {
     /// Reads `hermes --version`, whose first line looks like
-    /// `Hermes Agent v0.21.6 (2026.9.24)`, `Hermes Agent v0.21.6+12.gabc1234 (…)`
-    /// or `Hermes Agent v0.21.6 · stable`.
+    /// `Hermes Agent v1.0.0 (2026.10.15)`, `Hermes Agent v1.0.0+12.gabc1234 (…)`
+    /// `Hermes Agent v1.0.0-rc.1`, or `Hermes Agent v1.0.0 · stable`.
+    /// Non-semver dev checkouts (`Hermes Agent vgit.abc1234`) return None.
     pub fn from_hermes_output(text: &str) -> Option<Version> {
         let rest = text
             .lines()
             .find_map(|line| line.trim().strip_prefix("Hermes Agent v"))?;
         let token = rest.split(|c: char| c.is_whitespace() || c == '(').next()?;
-        let mut parts = token.split('+').next()?.split('.');
+        let core = token.split(['+', '-']).next()?;
+        let mut parts = core.split('.');
         let mut number = || parts.next()?.parse::<u32>().ok();
         let version = Version(number()?, number()?, number()?);
+        if parts.next().is_some() {
+            return None;
+        }
         Some(version)
     }
 }
@@ -231,12 +239,7 @@ impl Hermes {
             );
         }
         let text = String::from_utf8_lossy(&out.stdout);
-        let json = text
-            .lines()
-            .map(str::trim)
-            .rfind(|line| !line.is_empty())
-            .unwrap_or("null");
-        Ok(Some(serde_json::from_str(json).with_context(|| {
+        Ok(Some(parse_json_output(&text).with_context(|| {
             format!("unexpected output from hermes config get {key}: {text}")
         })?))
     }
@@ -248,6 +251,20 @@ impl Hermes {
         let args = ["plugins", "install", name, "--enable", "--yes-deps"];
         let out = self.run_in_profile(&args, SLOW)?;
         check(out, &["-p", &self.profile, "plugins", "install", name])
+    }
+
+    /// `hermes -p <profile> plugins enable <name>`
+    pub fn plugin_enable(&self, name: &str) -> Result<()> {
+        let args = ["plugins", "enable", name];
+        let out = self.run_in_profile(&args, SLOW)?;
+        check(out, &["-p", &self.profile, "plugins", "enable", name])
+    }
+
+    /// `hermes -p <profile> plugins disable <name>`
+    pub fn plugin_disable(&self, name: &str) -> Result<()> {
+        let args = ["plugins", "disable", name];
+        let out = self.run_in_profile(&args, QUICK)?;
+        check(out, &["-p", &self.profile, "plugins", "disable", name])
     }
 
     /// `hermes -p <profile> memory setup <provider>`
@@ -278,6 +295,28 @@ impl Hermes {
         }
         check(out, &["-p", &self.profile, "config", "unset", key])
     }
+}
+
+fn parse_json_output(text: &str) -> serde_json::Result<serde_json::Value> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(serde_json::Value::Null);
+    }
+    if let Ok(val) = serde_json::from_str(trimmed) {
+        return Ok(val);
+    }
+    // Hermes can print a leading warning/notice line before a single- or multi-line JSON block.
+    let mut pos = 0;
+    for segment in text.split_inclusive('\n') {
+        let candidate = text[pos..].trim();
+        if !candidate.is_empty()
+            && let Ok(val) = serde_json::from_str(candidate)
+        {
+            return Ok(val);
+        }
+        pos += segment.len();
+    }
+    serde_json::from_str(trimmed)
 }
 
 fn check(out: Output, args: &[&str]) -> Result<()> {
@@ -324,6 +363,10 @@ pub fn merge_soul(existing: Option<&str>, block: &str) -> String {
     {
         outside
             .strip_prefix(HERMES_SEEDED_IDENTITY)
+            .unwrap_or(outside)
+    } else if normalized == HERMES_LEGACY_SEEDED_SOUL {
+        outside
+            .strip_prefix(HERMES_LEGACY_SEEDED_IDENTITY)
             .unwrap_or(outside)
     } else {
         outside
@@ -396,29 +439,22 @@ impl Report {
     }
 }
 
-/// Reads Sunday's state. Fast once Sunday is set up; before that it asks
-/// Hermes about the profile.
+/// Reads Sunday's state, including Hermes's live installed version.
 pub fn report(engine: &Engine, m: &Manifest) -> Result<Report> {
     let hermes = Hermes::find(engine, m);
     let installed = engine.installed(&m.id)?;
     let saved = record(engine, m)?;
-    let mut version = saved
-        .as_ref()
-        .and_then(|r| r.version.as_deref())
-        .and_then(|v| Version::from_hermes_output(&format!("Hermes Agent v{v}")));
+    let version = hermes.as_ref().and_then(Hermes::version);
     let (profile, dir) = match (&saved, &hermes) {
         (Some(saved), Some(_)) if has_block(Path::new(&saved.dir)) => {
             (ProfileState::Ready, Some(PathBuf::from(&saved.dir)))
         }
         (_, None) => (ProfileState::Unknown, None),
-        (_, Some(hermes)) => {
-            version = hermes.version();
-            match hermes.profile_dir()? {
-                Some(dir) if has_block(&dir) => (ProfileState::Ready, Some(dir)),
-                Some(dir) => (ProfileState::Foreign, Some(dir)),
-                None => (ProfileState::Missing, None),
-            }
-        }
+        (_, Some(hermes)) => match hermes.profile_dir()? {
+            Some(dir) if has_block(&dir) => (ProfileState::Ready, Some(dir)),
+            Some(dir) => (ProfileState::Foreign, Some(dir)),
+            None => (ProfileState::Missing, None),
+        },
     };
     Ok(Report {
         hermes: hermes.map(|h| h.exe),
@@ -754,10 +790,39 @@ mod tests {
             read("Hermes Agent v0.21.6+12.gabc1234 (2026.9.24) · upstream abc"),
             Some(Version(0, 21, 6))
         );
+        assert_eq!(read("Hermes Agent v1.0.0 · stable"), Some(Version(1, 0, 0)));
+        assert_eq!(
+            read("Hermes Agent v1.0.0-rc.3 (2026.10.15) · canary"),
+            Some(Version(1, 0, 0))
+        );
+        assert_eq!(
+            read("Hermes Agent v1.0.0-dev+4.gabc1234"),
+            Some(Version(1, 0, 0))
+        );
         assert_eq!(read("Hermes Agent v1.2.3 · stable"), Some(Version(1, 2, 3)));
         assert_eq!(read("Hermes Agent vgit.abc1234 (2026.9.24)"), None);
+        assert_eq!(read("Hermes Agent vunknown (2026.10.15)"), None);
+        assert_eq!(read("Hermes Agent v1.0.0.1"), None);
         assert_eq!(read("something else"), None);
-        assert!(Version(0, 21, 2) < MIN_VERSION && Version(0, 22, 0) > MIN_VERSION);
+        assert!(Version(0, 21, 2) < MIN_VERSION && Version(1, 0, 0) > MIN_VERSION);
+    }
+
+    #[test]
+    fn parses_single_and_multiline_json_config_output() {
+        assert_eq!(
+            parse_json_output("\"holographic\"\n").unwrap(),
+            serde_json::json!("holographic")
+        );
+        assert_eq!(
+            parse_json_output("[\n  \"memory-wiki\",\n  \"holographic\"\n]\n").unwrap(),
+            serde_json::json!(["memory-wiki", "holographic"])
+        );
+        assert_eq!(
+            parse_json_output("Notice: migrated key\n{\n  \"enabled\": true\n}\n").unwrap(),
+            serde_json::json!({"enabled": true})
+        );
+        assert_eq!(parse_json_output("   \n").unwrap(), serde_json::Value::Null);
+        assert!(parse_json_output("not valid json\nstill invalid").is_err());
     }
 
     #[test]
@@ -783,6 +848,11 @@ mod tests {
         assert!(seeded.starts_with(BEGIN));
         assert!(!seeded.contains("You are Hermes Agent"));
         assert!(seeded.contains("Be direct: match the length"));
+
+        let legacy_seeded = merge_soul(Some(HERMES_LEGACY_SEEDED_SOUL), SOUL_BLOCK);
+        assert!(legacy_seeded.starts_with(BEGIN));
+        assert!(!legacy_seeded.contains("You are Hermes Agent"));
+        assert!(legacy_seeded.contains("Be targeted and efficient"));
 
         // The user's own persona is kept word for word, under the block.
         let mine = "You are Jarvis. Speak like a butler.\n\nAlways use metric units.";

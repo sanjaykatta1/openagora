@@ -140,7 +140,7 @@ openagora grants              the apps Sunday may see: list, allow, revoke
 openagora never               the never-capture list: list, add, remove
 openagora agents              coding agents: list, setup, remove (their own commands), add, forget
 openagora sessions            your coding sessions as Sunday reads them; allow, revoke Sunday's reading
-openagora sunday memory       Sunday's memory: status; use holographic; off; the digest on or off
+openagora sunday memory       Sunday's memory: status; use holographic; off; Memory Wiki on/off; the digest on or off
 openagora connect <app>       connect OpenAgora to an app that signs agents in with OAuth (T3 Code)
 openagora disconnect <app>    forget that sign-in
 openagora connections         the apps OpenAgora is connected to
@@ -518,6 +518,16 @@ Three layers, as the issue lays out; Hermes holds the memory itself.
   with its Python packages) and `hermes -p sunday memory setup holographic`.
   It needs Hermes 0.21.5 or later. `openagora sunday memory off` runs `hermes
   -p sunday memory off`; Holographic's facts stay in the profile.
+- **Browsing memory & session history: Memory Wiki** (`hermes-memory-wiki`).
+  `openagora sunday memory wiki on` (or Settings → Memory), after a yes, installs
+  and enables `hermes-memory-wiki` for Sunday (`hermes -p sunday plugins install
+  hermes-memory-wiki --enable --yes-deps`, or `hermes -p sunday plugins enable
+  memory-wiki` if already present). It adds a read-only **Memory Wiki** tab at
+  `/memory-wiki` in Sunday's dashboard showing auto-compiled subject pages, daily
+  logs from Sunday's `state.db`, and persistent memory (`MEMORY.md` / `USER.md`)
+  with zero extra LLM calls. `openagora sunday memory wiki off` runs
+  `hermes -p sunday plugins disable memory-wiki`. Actions are in the audit log
+  (`memory_wiki`).
 - **Keeping memory fresh: the digest.** `openagora sunday memory digest on`
   (after a yes) lets Sunday always read the agents' sessions, and while
   OpenAgora runs, every two hours when a session changed, it runs one turn of
@@ -562,7 +572,7 @@ logs.
   copies settings, keys, `SOUL.md`, skills and memory but not history). Messaging
   bots are copied only on request (`--clone-channels`), because a bot can belong
   to only one profile. Model logins are shared from Hermes's root auth.
-- **Minimum Hermes 0.21.3**, offering `hermes update` when older.
+- **Minimum Hermes 0.21.3** (tested through `v1.0.0` "Olympus"), checking live `hermes --version` output and offering `hermes update` when older.
 - **Identity.** A marked, OpenAgora-managed block at the top of the profile's
   `SOUL.md` (source: `sunday/SOUL.md`) says its name is Sunday on every surface,
   what OpenAgora is and Sunday's job, and the rules: confirm before installing,

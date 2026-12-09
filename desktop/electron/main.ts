@@ -706,6 +706,18 @@ function registerIpc(): void {
     return runEngine(["sunday", "memory", "use", provider, "--yes"]);
   });
   handle("memory-off", () => runEngine(["sunday", "memory", "off", "--yes"]));
+  handle("memory-wiki", (_e, on: unknown) => {
+    if (typeof on !== "boolean") throw new Error("invalid choice");
+    return runEngine(["sunday", "memory", "wiki", on ? "on" : "off", "--yes"]);
+  });
+  handle("sunday-rescan-plugins", async (_e, url: unknown, profile: unknown) => {
+    if (typeof url !== "string" || !LOCAL_URL.test(url) || typeof profile !== "string" || !VALID_ID.test(profile)) {
+      throw new Error("invalid dashboard address");
+    }
+    const endpoint = new URL("/api/dashboard/plugins/rescan", url);
+    endpoint.searchParams.set("profile", profile);
+    await fetch(endpoint, { signal: AbortSignal.timeout(2000) }).catch(() => {});
+  });
   handle("memory-digest", (_e, on: unknown) => {
     if (typeof on !== "boolean") throw new Error("invalid choice");
     return runEngine(["sunday", "memory", "digest", on ? "on" : "off", "--yes"]);

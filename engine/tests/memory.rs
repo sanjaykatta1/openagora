@@ -640,6 +640,17 @@ fn sunday_keeps_what_it_remembers_and_a_digest_keeps_it_fresh() {
             "hermes -p sunday memory setup holographic",
         ]}])
     );
+    assert_eq!(
+        status["wiki"],
+        json!({
+            "installed": false,
+            "enabled": false,
+            "needs": "0.21.3",
+            "route": "/memory-wiki",
+            "enable_commands": ["hermes -p sunday plugins install hermes-memory-wiki --enable --yes-deps"],
+            "disable_commands": ["hermes -p sunday plugins disable memory-wiki"],
+        })
+    );
     assert_eq!(status["digest"], false);
     let agents: Vec<(&str, bool)> = status["sessions"]
         .as_array()
@@ -828,5 +839,109 @@ fn sunday_keeps_what_it_remembers_and_a_digest_keeps_it_fresh() {
         rows.iter()
             .any(|r| r.starts_with("memory_provider holographic failed: ")),
         "{rows:?}"
+    );
+}
+
+#[test]
+fn memory_wiki_installs_enables_disables_and_reenables_on_sunday_only() {
+    let env = Env::new();
+    env.install_hermes_by_hand();
+    env.set_hermes_version("1.0.0");
+    env.ok(&["sunday", "setup", "--fresh"]);
+    let before = env.snapshot_outside_sunday();
+
+    // Requires explicit confirmation without a terminal.
+    assert!(
+        !env.run(&["sunday", "memory", "wiki", "on"])
+            .status
+            .success()
+    );
+    assert!(!env.sunday_dir().join("plugins/memory-wiki").exists());
+
+    // Enforces minimum Hermes version cleanly.
+    env.set_hermes_version("0.20.2");
+    let too_old = env.run(&["sunday", "memory", "wiki", "on", "--yes"]);
+    assert!(!too_old.status.success());
+    let err = String::from_utf8_lossy(&too_old.stderr);
+    assert!(
+        err.contains("Memory Wiki needs Hermes 0.21.3 or later"),
+        "{err}"
+    );
+    env.set_hermes_version("1.0.0");
+
+    // First enable installs and enables `hermes-memory-wiki` into `plugins/memory-wiki`.
+    let out = env.ok(&["sunday", "memory", "wiki", "on", "--yes"]);
+    assert!(out.contains("/memory-wiki"), "{out}");
+    assert!(env.sunday_dir().join("plugins/memory-wiki").is_dir());
+    let status = env.json(&["sunday", "memory", "status", "--json"]);
+    assert_eq!(status["wiki"]["installed"], true);
+    assert_eq!(status["wiki"]["enabled"], true);
+    assert_eq!(
+        status["wiki"]["enable_commands"],
+        json!(["hermes -p sunday plugins enable memory-wiki"])
+    );
+    assert!(
+        env.ok(&["sunday", "memory"])
+            .contains("Memory Wiki: on (/memory-wiki in Sunday's dashboard")
+    );
+
+    // Disable keeps the plugin directory on disk and flips config safely.
+    let off = env.ok(&["sunday", "memory", "wiki", "off", "--yes"]);
+    assert!(off.contains("disabled"), "{off}");
+    assert!(env.sunday_dir().join("plugins/memory-wiki").is_dir());
+    let status = env.json(&["sunday", "memory", "status", "--json"]);
+    assert_eq!(status["wiki"]["installed"], true);
+    assert_eq!(status["wiki"]["enabled"], false);
+    assert!(
+        env.ok(&["sunday", "memory"])
+            .contains("Memory Wiki: installed, disabled")
+    );
+
+    // Re-enabling runs `plugins enable memory-wiki` rather than reinstalling over an existing dir.
+    let calls_before = env.hermes_calls().len();
+    env.ok(&["sunday", "memory", "wiki", "on", "--yes"]);
+    let new_calls = &env.hermes_calls()[calls_before..];
+    assert!(
+        new_calls.contains(&"-p sunday plugins enable memory-wiki".to_string()),
+        "{new_calls:?}"
+    );
+    assert!(
+        !new_calls
+            .iter()
+            .any(|c| c.contains("plugins install hermes-memory-wiki")),
+        "{new_calls:?}"
+    );
+    assert_eq!(
+        env.json(&["sunday", "memory", "status", "--json"])["wiki"]["enabled"],
+        true
+    );
+
+    // Every Hermes call stayed within Sunday's profile and left host Hermes untouched.
+    for call in env.hermes_calls() {
+        assert!(
+            call.starts_with("-p sunday ") || call == "--version" || call.starts_with("profile "),
+            "{call}"
+        );
+    }
+    assert_eq!(env.snapshot_outside_sunday(), before);
+
+    let wiki_audit: Vec<(String, String)> = env
+        .audit()
+        .into_iter()
+        .filter(|e| e["action"] == "memory_wiki")
+        .map(|e| {
+            (
+                e["target"].as_str().unwrap().to_string(),
+                e["outcome"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    assert!(
+        wiki_audit.contains(&("on".to_string(), "ok".to_string())),
+        "{wiki_audit:?}"
+    );
+    assert!(
+        wiki_audit.contains(&("off".to_string(), "ok".to_string())),
+        "{wiki_audit:?}"
     );
 }

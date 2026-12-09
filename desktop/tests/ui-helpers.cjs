@@ -97,6 +97,11 @@ function freshFakeState(overrides = {}) {
     background: { on: false, paused: false, keep_days: 7, captures: 0, bytes: 0 },
     memory: {
       provider: null, digest: false, sessions: [],
+      wiki: {
+        installed: false, enabled: false, needs: '0.21.3', route: '/memory-wiki',
+        enable_commands: ['hermes -p sunday plugins install hermes-memory-wiki --enable --yes-deps'],
+        disable_commands: ['hermes -p sunday plugins disable memory-wiki'],
+      },
       providers: [{ id: 'holographic', name: 'Holographic', needs: '0.21.5', commands: [
         'hermes -p sunday plugins install holographic --enable --yes-deps', 'hermes -p sunday memory setup holographic',
       ] }],
@@ -145,6 +150,21 @@ async function installFakeEngine(app, state) {
       pid: f().running ? f().pid : null, url: f().running ? f().dashboardUrl : null, home_url: f().running ? f().dashboardUrl : null,
     });
     const ok = { ok: true, stdout: '', stderr: '' };
+    const semverOk = (v, min) => {
+      const parse = (s) => {
+        const core = String(s).split(/[+-]/)[0].split('.');
+        if (core.length !== 3) return null;
+        const nums = core.map((n) => (/^\d+$/.test(n) ? Number(n) : NaN));
+        return nums.every(Number.isFinite) ? nums : null;
+      };
+      const a = parse(v);
+      const b = parse(min);
+      if (!a || !b) return null;
+      for (let i = 0; i < 3; i++) {
+        if (a[i] !== b[i]) return a[i] > b[i];
+      }
+      return true;
+    };
     const handle = (channel, fn) => { ipcMain.removeHandler(channel); ipcMain.handle(channel, fn); };
     handle('catalog', () => [listing(), ...f().extraApps]);
     handle('sunday-status', () => ({
@@ -152,7 +172,7 @@ async function installFakeEngine(app, state) {
       hermes: f().present ? '/home/test/.local/bin/hermes' : null,
       installed: f().installed, adopted: f().adopted, ask_how_to_start: !(f().installed && f().clean),
       version: f().present ? f().version : null, min_version: '0.21.3',
-      version_ok: f().present ? f().version >= '0.21.3' : null,
+      version_ok: f().present ? semverOk(f().version, '0.21.3') : null,
       setup: f().present ? f().setup : 'unknown',
       profile_dir: f().setup === 'missing' ? null : '/home/test/.hermes/profiles/sunday',
       connected: f().connected,
@@ -181,7 +201,13 @@ async function installFakeEngine(app, state) {
       return ok;
     });
     handle('stop', (_e, id) => { f().calls.push(['stop', id]); f().running = false; return ok; });
-    handle('update-app', (_e, id) => { f().calls.push(['update-app', id]); f().version = '0.21.6'; return ok; });
+    handle('update-app', (_e, id) => { f().calls.push(['update-app', id]); f().version = '1.0.0'; return ok; });
+    handle('sunday-rescan-plugins', async (_e, url, profile) => {
+      f().calls.push(['sunday-rescan-plugins', url, profile]);
+      const endpoint = new URL('/api/dashboard/plugins/rescan', url);
+      endpoint.searchParams.set('profile', profile);
+      await fetch(endpoint).catch(() => {});
+    });
     handle('uninstall', (_e, id) => {
       f().calls.push(['uninstall', id]);
       f().installed = false; f().adopted = false; f().running = false; f().setup = 'missing';
@@ -246,6 +272,14 @@ async function installFakeEngine(app, state) {
     handle('memory-state', () => f().memory);
     handle('memory-use', (_e, provider) => { f().calls.push(['memory-use', provider]); f().memory.provider = provider; return ok; });
     handle('memory-off', () => { f().calls.push(['memory-off']); f().memory.provider = null; return ok; });
+    handle('memory-wiki', (_e, on) => {
+      f().calls.push(['memory-wiki', on]);
+      const wiki = f().memory.wiki;
+      wiki.installed = true;
+      wiki.enabled = on;
+      wiki.enable_commands = ['hermes -p sunday plugins enable memory-wiki'];
+      return ok;
+    });
     handle('memory-digest', (_e, on) => {
       f().calls.push(['memory-digest', on]);
       f().memory.digest = on;

@@ -5,6 +5,7 @@
 //! user did in their coding agents. OpenAgora runs Hermes's own commands, for
 //! the `sunday` profile only, after the user agrees.
 
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -18,12 +19,19 @@ use crate::manifest::Manifest;
 use crate::paths::Paths;
 use crate::sessions;
 use crate::state;
-use crate::sunday::{Hermes, Version};
+use crate::sunday::{Hermes, MIN_VERSION, Version};
 
 /// The memory providers OpenAgora sets up, with the Hermes version each
 /// needs (from Hermes's plugin catalog).
 pub const PROVIDERS: &[(&str, &str, Version)] =
     &[("holographic", "Holographic", Version(0, 21, 5))];
+
+/// Official Hermes plugin that compiles a read-only Memory Wiki dashboard tab
+/// (`subjects`, `daily logs`, `MEMORY.md` / `USER.md`) from local `state.db`.
+pub const WIKI_CATALOG_ID: &str = "hermes-memory-wiki";
+pub const WIKI_PLUGIN_NAME: &str = "memory-wiki";
+pub const WIKI_ROUTE: &str = "/memory-wiki";
+pub const WIKI_NEEDS: Version = MIN_VERSION;
 
 /// The skill the digest runs with.
 pub const DIGEST_SKILL: &str = "openagora-memory";
@@ -106,6 +114,8 @@ pub struct Status {
     pub provider: Option<String>,
     /// Providers OpenAgora can set up.
     pub providers: Vec<Provider>,
+    /// Memory Wiki plugin state (`hermes-memory-wiki`).
+    pub wiki: WikiStatus,
     /// Whether the digest is on.
     pub digest: bool,
     /// When the digest last ran, and what Sunday said.
@@ -129,6 +139,22 @@ pub struct Provider {
 }
 
 #[derive(Debug, Serialize)]
+pub struct WikiStatus {
+    /// Whether `memory-wiki` is present in Sunday's `plugins/` folder.
+    pub installed: bool,
+    /// Whether `memory-wiki` is enabled for Sunday's profile.
+    pub enabled: bool,
+    /// The Hermes version it needs.
+    pub needs: String,
+    /// Dashboard route for viewing it.
+    pub route: String,
+    /// Exact Hermes command that enables it (installs if missing, enables if already present).
+    pub enable_commands: Vec<String>,
+    /// Exact Hermes command that disables it.
+    pub disable_commands: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
 pub struct AgentSessions {
     pub agent: String,
     pub name: String,
@@ -144,13 +170,18 @@ fn hermes(engine: &Engine, m: &Manifest) -> Result<Hermes> {
     })
 }
 
-/// Hermes, with Sunday set up.
-fn sunday(engine: &Engine, m: &Manifest) -> Result<Hermes> {
+/// Hermes and Sunday's profile folder, once set up.
+fn sunday_with_dir(engine: &Engine, m: &Manifest) -> Result<(Hermes, PathBuf)> {
     let hermes = hermes(engine, m)?;
-    hermes
+    let dir = hermes
         .profile_dir()?
         .context("Sunday isn't set up yet. Set it up first: openagora sunday setup")?;
-    Ok(hermes)
+    Ok((hermes, dir))
+}
+
+/// Hermes, with Sunday set up.
+fn sunday(engine: &Engine, m: &Manifest) -> Result<Hermes> {
+    Ok(sunday_with_dir(engine, m)?.0)
 }
 
 /// The coding agents whose sessions OpenAgora can read on this computer.
@@ -171,9 +202,59 @@ fn provider_of(hermes: &Hermes) -> Result<Option<String>> {
         .filter(|p| !p.is_empty()))
 }
 
+fn wiki_installed(profile_dir: &Path) -> bool {
+    profile_dir.join("plugins").join(WIKI_PLUGIN_NAME).is_dir()
+}
+
+fn json_has_wiki(val: &serde_json::Value) -> bool {
+    val.as_array().is_some_and(|items| {
+        items
+            .iter()
+            .filter_map(|v| v.as_str())
+            .any(|name| name == WIKI_PLUGIN_NAME || name == WIKI_CATALOG_ID)
+    })
+}
+
+fn wiki_commands(installed: bool) -> (Vec<String>, Vec<String>) {
+    let enable = if installed {
+        format!("hermes -p sunday plugins enable {WIKI_PLUGIN_NAME}")
+    } else {
+        format!("hermes -p sunday plugins install {WIKI_CATALOG_ID} --enable --yes-deps")
+    };
+    let disable = format!("hermes -p sunday plugins disable {WIKI_PLUGIN_NAME}");
+    (vec![enable], vec![disable])
+}
+
+fn wiki_status_for(hermes: &Hermes, profile_dir: &Path) -> Result<WikiStatus> {
+    let installed = wiki_installed(profile_dir);
+    let enabled = if installed {
+        let disabled = hermes
+            .config_get("plugins.disabled")?
+            .as_ref()
+            .is_some_and(json_has_wiki);
+        let in_allow_list = hermes
+            .config_get("plugins.enabled")?
+            .as_ref()
+            .is_some_and(json_has_wiki);
+        !disabled && in_allow_list
+    } else {
+        false
+    };
+    let (enable_commands, disable_commands) = wiki_commands(installed);
+    Ok(WikiStatus {
+        installed,
+        enabled,
+        needs: WIKI_NEEDS.to_string(),
+        route: WIKI_ROUTE.into(),
+        enable_commands,
+        disable_commands,
+    })
+}
+
 pub fn status(engine: &Engine, m: &Manifest) -> Result<Status> {
-    let hermes = sunday(engine, m)?;
+    let (hermes, profile_dir) = sunday_with_dir(engine, m)?;
     let saved = saved(&engine.paths);
+    let wiki = wiki_status_for(&hermes, &profile_dir)?;
     let sessions = readable_agents()
         .into_iter()
         .map(|(agent, name)| AgentSessions {
@@ -202,6 +283,7 @@ pub fn status(engine: &Engine, m: &Manifest) -> Result<Status> {
                 commands: use_commands(id),
             })
             .collect(),
+        wiki,
         digest: saved.digest,
         digest_last_run: saved.last_run,
         digest_last_result: saved.last_result,
@@ -257,6 +339,43 @@ pub fn use_provider(engine: &Engine, m: &Manifest, provider: &str) -> Result<()>
 /// provider's own store stays in Sunday's profile.
 pub fn memory_off(engine: &Engine, m: &Manifest) -> Result<()> {
     sunday(engine, m)?.memory_off()
+}
+
+/// Enables Memory Wiki (`hermes-memory-wiki`) for Sunday's profile, installing
+/// it first when not yet present.
+pub fn wiki_on(engine: &Engine, m: &Manifest) -> Result<()> {
+    let (hermes, dir) = sunday_with_dir(engine, m)?;
+    if let Some(version) = hermes.version()
+        && version < WIKI_NEEDS
+    {
+        bail!(
+            "Memory Wiki needs {} {WIKI_NEEDS} or later, and this computer has {version}. Update it first: openagora update {}",
+            m.name,
+            m.id
+        );
+    }
+    if wiki_installed(&dir) {
+        hermes.plugin_enable(WIKI_PLUGIN_NAME)?;
+    } else {
+        hermes.plugin_install(WIKI_CATALOG_ID)?;
+    }
+    if !wiki_status_for(&hermes, &dir)?.enabled {
+        bail!(
+            "{} didn't enable Memory Wiki for Sunday. See `hermes -p sunday plugins list`.",
+            m.name
+        );
+    }
+    Ok(())
+}
+
+/// Disables Memory Wiki (`hermes -p sunday plugins disable memory-wiki`) without
+/// removing files from Sunday's profile.
+pub fn wiki_off(engine: &Engine, m: &Manifest) -> Result<()> {
+    let (hermes, dir) = sunday_with_dir(engine, m)?;
+    if wiki_installed(&dir) {
+        hermes.plugin_disable(WIKI_PLUGIN_NAME)?;
+    }
+    Ok(())
 }
 
 /// Lets Sunday always read an agent's sessions.

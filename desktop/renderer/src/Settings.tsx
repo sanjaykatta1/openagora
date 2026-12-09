@@ -42,7 +42,7 @@ export function Settings(props: {
       onOpenPage={props.onOpenPage} onStopUsing={props.onStopUsing} onRemove={props.onRemove} />,
     privacy: () => <PrivacySettings />,
     agents: () => <CodingAgentsSettings apps={props.apps} />,
-    memory: () => <MemorySettings onBackground={props.onBackground} />,
+    memory: () => <MemorySettings onBackground={props.onBackground} onOpenPage={props.onOpenPage} />,
     activity: () => <ActivitySettings />,
   };
   return (

@@ -37,6 +37,7 @@ export function App() {
   const [sunday, setSunday] = useState<SundayStatus | null>(null);
   const [sundayError, setSundayError] = useState<string | null>(null);
   const [dashboardRoute, setDashboardRoute] = useState("/");
+  const [dashboardNav, setDashboardNav] = useState(0);
   const [asks, setAsks] = useState<ConfirmRequest[]>([]);
   const [background, setBackground] = useState<BackgroundState | null>(null);
 
@@ -228,7 +229,11 @@ export function App() {
 
   /** One of Hermes's own pages, in Sunday's dashboard. */
   const openDashboardPage = async (route: string) => {
+    if (route === "/memory-wiki" && stage === "running" && sunday?.url) {
+      await bridge?.sundayRescanPlugins(sunday.url, sunday.profile).catch(() => {});
+    }
     setDashboardRoute(route);
+    setDashboardNav((n) => n + 1);
     setView({ kind: "sunday" });
     if (stage === "start" && agentListing) await act(agentListing, "start", "Starting Sunday…");
   };
@@ -323,7 +328,7 @@ export function App() {
 
           {/* Sunday's dashboard stays loaded while you look at other pages. */}
           {sunday && stage === "running" && (
-            <SundayDashboard key={`${sunday.pid}`} status={sunday} visible={showingDashboard} route={dashboardRoute}
+            <SundayDashboard key={`${sunday.pid}`} status={sunday} visible={showingDashboard} route={dashboardRoute} nav={dashboardNav}
               busy={busy[SUNDAY_ID]} onConnect={() => setAskingConnect(true)} />
           )}
 

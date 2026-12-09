@@ -493,3 +493,34 @@ fn pending_identity_cleanup_survives_a_missing_hermes_and_retries_during_setup()
     );
     assert_only_sunday(&env);
 }
+
+#[test]
+fn report_reflects_live_hermes_version_after_external_upgrade_and_handles_v1_formats() {
+    let env = Env::new();
+    env.install_hermes_by_hand();
+    env.ok(&["sunday", "setup", "--fresh"]);
+    assert_eq!(
+        env.json(&["sunday", "status", "--json"])["version"],
+        "0.21.6"
+    );
+
+    // External Hermes upgrade (e.g. `hermes update` outside OpenAgora) must not
+    // keep showing stale `saved.version` from `hermes.profile.toml`.
+    env.set_hermes_version("1.0.0");
+    let upgraded = env.json(&["sunday", "status", "--json"]);
+    assert_eq!(upgraded["version"], "1.0.0");
+    assert_eq!(upgraded["version_ok"], true);
+    assert_eq!(upgraded["setup"], "ready");
+
+    env.set_hermes_version("1.0.0-rc.3");
+    let rc = env.json(&["sunday", "status", "--json"]);
+    assert_eq!(rc["version"], "1.0.0");
+    assert_eq!(rc["version_ok"], true);
+
+    // Non-semver dev checkouts leave version unknown without blocking Sunday.
+    env.set_hermes_version("git.abc1234");
+    let dev = env.json(&["sunday", "status", "--json"]);
+    assert_eq!(dev["version"], serde_json::Value::Null);
+    assert_eq!(dev["version_ok"], serde_json::Value::Null);
+    assert_only_sunday(&env);
+}

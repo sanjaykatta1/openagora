@@ -107,7 +107,15 @@ export function SundayHome(props: {
       ? <p className="muted">Not available on {osName(bridge.platform)}</p>
       : primary("Install Hermes", props.onInstall, !listing);
   } else if (stage === "update") {
-    body = primary("Update Hermes", props.onUpdate);
+    body = <>
+      <p className="muted" role="status">
+        {status?.version
+          ? `Hermes ${status.version} is installed; Sunday needs ${status.min_version} or later. Updates run `
+          : `Sunday needs Hermes ${status?.min_version ?? "0.21.3"} or later. Updates run `}
+        <code>hermes update</code>.
+      </p>
+      {primary("Update Hermes", props.onUpdate)}
+    </>;
   } else if (stage === "choose") {
     body = <>
       <fieldset className="choices" disabled={!!busy}>
@@ -173,19 +181,22 @@ interface WebviewElement extends HTMLElement {
 }
 
 /** Hermes's dashboard for Sunday's profile. */
-export function SundayDashboard(props: { status: SundayStatus; visible: boolean; route: string; busy?: string; onConnect: () => void }) {
+export function SundayDashboard(props: { status: SundayStatus; visible: boolean; route: string; nav?: number; busy?: string; onConnect: () => void }) {
   const { status } = props;
   const ref = useRef<WebviewElement | null>(null);
   const [src] = useState(() => dashboardUrl(status.url!, props.route, status.profile));
   const shown = useRef(src);
+  const navRef = useRef(props.nav ?? 0);
   const [failure, setFailure] = useState<string | null>(null);
 
   useEffect(() => {
     const target = dashboardUrl(status.url!, props.route, status.profile);
-    if (target === shown.current) return;
+    const nav = props.nav ?? 0;
+    if (target === shown.current && nav === navRef.current) return;
     shown.current = target;
+    navRef.current = nav;
     void ref.current?.loadURL(target).catch(() => {});
-  }, [props.route, status.url, status.profile]);
+  }, [props.route, props.nav, status.url, status.profile]);
 
   useEffect(() => {
     const view = ref.current;

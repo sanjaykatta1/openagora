@@ -160,6 +160,12 @@ enum Cmd {
         #[command(subcommand)]
         action: Option<SessionsCmd>,
     },
+    /// Canonical project folders (pinned + auto-discovered across agents)
+    /// and FTS5 session/commit search index.
+    Projects {
+        #[command(subcommand)]
+        action: Option<ProjectsCmd>,
+    },
     /// Background mode (off unless you turn it on): OpenAgora keeps what the
     /// apps you always allowed show, on this computer, for Sunday to search.
     Background {
@@ -478,6 +484,54 @@ enum SessionsCmd {
     Allow { agent: String },
     /// Take that back: Sunday asks again before reading them.
     Revoke { agent: String },
+}
+
+#[derive(Subcommand)]
+enum ProjectsCmd {
+    /// List canonical projects (pinned + auto-discovered, worktrees merged).
+    List {
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Add/pin a project folder (worktrees canonicalize to the main git repo root).
+    Add {
+        /// Path to the folder.
+        path: PathBuf,
+        /// Optional display name override.
+        #[arg(long)]
+        name: Option<String>,
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Unpin a project by id, name, or path.
+    Remove {
+        project: String,
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show a project's git state, recent commits, docs, and recent sessions.
+    Brief {
+        project: String,
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Search across indexed sessions and commits.
+    Search {
+        query: String,
+        /// Optional project id, name, or path.
+        #[arg(long)]
+        project: Option<String>,
+        /// Max results per category.
+        #[arg(long, default_value_t = 15)]
+        limit: usize,
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 fn main() -> ExitCode {
@@ -1299,7 +1353,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                 }
                 AgentsCmd::Setup { id, yes, no_hook } => {
                     let d = agents::descriptor(&id).ok_or_else(|| {
-                        anyhow::anyhow!("no coding agent {id:?} that OpenAgora can set up (claude-code, codex, opencode); for another one, see: openagora agents add --help")
+                        anyhow::anyhow!("no coding agent {id:?} that OpenAgora can set up (claude-code, codex, gemini-cli, opencode); for another one, see: openagora agents add --help")
                     })?;
                     let found = agents::find(d);
                     if found.exe.is_none() {
@@ -1717,6 +1771,114 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                         "{}  {:<10} {:<14} {:<10} {}{via}: {}",
                         e.at, e.client, e.action, e.target, e.decision, e.outcome
                     );
+                }
+            }
+        }
+        Cmd::Projects { action } => {
+            let paths = Paths::from_env()?;
+            match action.unwrap_or(ProjectsCmd::List { json: false }) {
+                ProjectsCmd::List { json } => {
+                    let listed = openagora::projects::list(&paths)?;
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({"projects": listed}))?
+                        );
+                    } else if listed.is_empty() {
+                        println!("No projects yet. Run: openagora projects add <path>");
+                    } else {
+                        for p in listed {
+                            let pin = if p.pinned { " [pinned]" } else { "" };
+                            let branch = p.branch.map(|b| format!(" ({b})")).unwrap_or_default();
+                            println!(
+                                "{:<16}  {}{}{}  [{} sessions]  {}",
+                                p.id, p.name, pin, branch, p.session_count, p.root
+                            );
+                        }
+                    }
+                }
+                ProjectsCmd::Add { path, name, json } => {
+                    let project = openagora::projects::add(&paths, &path, name.as_deref())?;
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({"project": project}))?
+                        );
+                    } else {
+                        println!("Added {} ({}): {}", project.name, project.id, project.root);
+                    }
+                }
+                ProjectsCmd::Remove { project, json } => {
+                    let removed = openagora::projects::remove(&paths, &project)?;
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({"removed": removed}))?
+                        );
+                    } else if removed {
+                        println!("Removed {project}.");
+                    } else {
+                        println!("No pinned project matching {project:?}.");
+                    }
+                }
+                ProjectsCmd::Brief { project, json } => {
+                    let brief = openagora::projects::brief(&paths, &project)?;
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({"brief": brief}))?
+                        );
+                    } else {
+                        println!(
+                            "{} ({}): {}",
+                            brief.project.name, brief.project.id, brief.project.root
+                        );
+                        if let Some(b) = &brief.project.branch {
+                            println!("Branch: {b}");
+                        }
+                        if !brief.dirty_files.is_empty() {
+                            println!("Dirty files ({}):", brief.dirty_files.len());
+                            for d in &brief.dirty_files {
+                                println!("  {d}");
+                            }
+                        }
+                        for c in &brief.recent_commits {
+                            println!("Commit {}: {}", &c.sha[..c.sha.len().min(8)], c.subject);
+                        }
+                        for s in &brief.recent_sessions {
+                            println!("Session [{}] {}: {}", s.agent, s.session_id, s.title);
+                        }
+                    }
+                }
+                ProjectsCmd::Search {
+                    query,
+                    project,
+                    limit,
+                    json,
+                } => {
+                    let results =
+                        openagora::projects::search(&paths, &query, project.as_deref(), limit)?;
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({"results": results}))?
+                        );
+                    } else {
+                        for s in &results.sessions {
+                            println!(
+                                "[{}] {} ({}): {}",
+                                s.agent, s.project_name, s.session_id, s.title
+                            );
+                        }
+                        for c in &results.commits {
+                            println!(
+                                "[git] {} ({}): {}",
+                                c.project_name,
+                                &c.sha[..c.sha.len().min(8)],
+                                c.subject
+                            );
+                        }
+                    }
                 }
             }
         }

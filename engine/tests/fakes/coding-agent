@@ -1,11 +1,11 @@
 #!/bin/sh
-# Stands in for Claude Code (`claude`), Codex (`codex`) and OpenCode
-# (`opencode`) in tests. Copied under each name, it acts as that tool's
-# `--version` and `mcp add|get|list|remove`, records every call in
-# $AGENT_CALLS, and keeps its MCP servers in $HOME/.fake-<tool>-mcp/. As
-# OpenCode it also runs $FAKE_OPENCODE_SERVER: OpenCode 1's `serve`, or
-# OpenCode 2's `service start`, which registers the service in
-# $XDG_STATE_HOME/opencode/service.json.
+# Stands in for Claude Code (`claude`), Codex (`codex`), Gemini CLI (`gemini`)
+# and OpenCode (`opencode`) in tests. Copied under each name, it acts as that
+# tool's `--version` and `mcp add|get|list|remove`, records every call in
+# $AGENT_CALLS, and keeps its MCP servers in $HOME/.fake-<tool>-mcp/ (and
+# $HOME/.gemini/settings.json for `gemini`). As OpenCode it also runs
+# $FAKE_OPENCODE_SERVER: OpenCode 1's `serve`, or OpenCode 2's `service start`,
+# which registers the service in $XDG_STATE_HOME/opencode/service.json.
 tool=$(basename "$0")
 echo "$tool $*" >> "${AGENT_CALLS:-/dev/null}"
 dir="$HOME/.fake-$tool-mcp"
@@ -14,6 +14,7 @@ case "$1" in
     case "$tool" in
       claude) echo "2.1.300 (Claude Code)" ;;
       codex) echo "codex-cli 0.130.0" ;;
+      gemini) echo "0.26.0" ;;
       opencode) cat "$HOME/.fake-opencode-version" 2>/dev/null || echo "1.19.3" ;;
     esac
     exit 0 ;;
@@ -37,7 +38,7 @@ case "$1" in
     nohup python3 "$FAKE_OPENCODE_SERVER" --api 2 --registration "$state/service.json" >/dev/null 2>&1 &
     i=0
     while [ ! -s "$state/service.json" ] && [ "$i" -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
-    python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["url"])' "$state/service.json"
+    python3 -B -c 'import json, sys; print(json.load(open(sys.argv[1]))["url"])' "$state/service.json"
     exit 0 ;;
   plugin)
     # Claude Code's plugin commands: marketplace add|remove, install|uninstall.
@@ -64,17 +65,36 @@ case "$action" in
   add)
     # Options may come before or after the name, until `--`.
     name=""
+    cmd=""
     while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do
       case "$1" in
         --scope|--transport|--env|-e|-s|-t) shift 2 ;;
         --*) shift ;;
-        *) [ -z "$name" ] && name=$1; shift ;;
+        *) [ -z "$name" ] && name=$1 || cmd=$1; shift ;;
       esac
     done
     [ "$1" = "--" ] && shift
-    if [ -z "$name" ] || [ "$#" -eq 0 ]; then echo "usage: mcp add <name> -- <command>" >&2; exit 2; fi
+    if [ -z "$name" ] || { [ -z "$cmd" ] && [ "$#" -eq 0 ]; }; then echo "usage: mcp add <name> -- <command>" >&2; exit 2; fi
     mkdir -p "$dir"
-    printf '%s\n' "$*" > "$dir/$name"
+    if [ -n "$cmd" ]; then
+      printf '%s %s\n' "$cmd" "$*" > "$dir/$name"
+    else
+      printf '%s\n' "$*" > "$dir/$name"
+    fi
+    if [ "$tool" = gemini ]; then
+      gdir="${GEMINI_CLI_HOME:-$HOME}/.gemini"
+      mkdir -p "$gdir"
+      python3 -B -c '
+import json, os, sys
+path = os.path.join(sys.argv[1], "settings.json")
+try:
+    data = json.load(open(path))
+except FileNotFoundError:
+    data = {}
+data.setdefault("mcpServers", {})[sys.argv[2]] = {"command": sys.argv[3], "args": sys.argv[4:]}
+json.dump(data, open(path, "w"), indent=2)
+' "$gdir" "$name" "$cmd" "$@"
+    fi
     echo "Added MCP server $name"
     ;;
   get)
@@ -86,8 +106,31 @@ case "$action" in
     exit 0
     ;;
   remove)
-    name=$1
-    if [ -f "$dir/$name" ]; then rm "$dir/$name"; echo "Removed $name"; else echo "No MCP server named '$name' found." >&2; exit 1; fi
+    name=""
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        --scope|-s) shift 2 ;;
+        --*) shift ;;
+        *) [ -z "$name" ] && name=$1; shift ;;
+      esac
+    done
+    if [ -f "$dir/$name" ]; then
+      rm "$dir/$name"
+      if [ "$tool" = gemini ]; then
+        gdir="${GEMINI_CLI_HOME:-$HOME}/.gemini"
+        python3 -B -c '
+import json, os, sys
+path = os.path.join(sys.argv[1], "settings.json")
+if os.path.exists(path):
+    data = json.load(open(path))
+    data.get("mcpServers", {}).pop(sys.argv[2], None)
+    json.dump(data, open(path, "w"), indent=2)
+' "$gdir" "$name"
+      fi
+      echo "Removed $name"
+    else
+      echo "No MCP server named '$name' found." >&2; exit 1
+    fi
     ;;
   *) echo "unknown mcp command: $action" >&2; exit 2 ;;
 esac

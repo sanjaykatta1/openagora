@@ -2,9 +2,11 @@
 // here; each page is its own file.
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { NEW_AGENT_PREFERENCES, SUNDAY_ID, parseAgentPreferences, type AgentPreferences } from "../../electron/agents";
-import { bridge, errorText, type App as Listing, type BackgroundState, type ConfirmRequest, type EngineResult, type SundaySetupChoice, type SundayStatus, type UpdateState } from "./api";
+import { bridge, errorText, type App as Listing, type BackgroundState, type ConfirmRequest, type EngineResult, type ProjectInfo, type SundaySetupChoice, type SundayStatus, type UpdateState } from "./api";
 import { AppTab, StoppedTab } from "./AppTab";
 import { backgroundWords } from "./Background";
+import { ChatView } from "./ChatView";
+import { CommandPalette } from "./CommandPalette";
 import { AgentConfirm } from "./Confirm";
 import { Settings, type SettingsTab } from "./Settings";
 import { Detail, InstallDialog, Library, Store } from "./Store";
@@ -36,7 +38,12 @@ export function App() {
   const [askingConnect, setAskingConnect] = useState(false);
   const [sunday, setSunday] = useState<SundayStatus | null>(null);
   const [sundayError, setSundayError] = useState<string | null>(null);
-  const [dashboardRoute, setDashboardRoute] = useState("/");
+  const [dashboardPage, setDashboardPage] = useState<string | null>(null);
+  const [projects, setProjects] = useState<ProjectInfo[]>([]);
+  const [activeProject, setActiveProject] = useState<ProjectInfo | null>(null);
+  const [showDiscovered, setShowDiscovered] = useState(false);
+  const [splitTabId, setSplitTabId] = useState<string | null>(null);
+  const [paletteOpen, setPaletteOpen] = useState(false);
   const [asks, setAsks] = useState<ConfirmRequest[]>([]);
   const [background, setBackground] = useState<BackgroundState | null>(null);
 
@@ -77,6 +84,16 @@ export function App() {
     }
   }, []);
 
+  const refreshProjects = useCallback(async () => {
+    if (!bridge?.projects) return;
+    try {
+      const res = await bridge.projects.list();
+      const next = res?.projects ?? [];
+      setProjects(next);
+      setActiveProject((cur) => (cur ? next.find((p) => p.root === cur.root) ?? null : null));
+    } catch { /* ignore if daemon/engine not ready */ }
+  }, []);
+
   const refresh = useCallback(async () => {
     if (!bridge) return;
     try {
@@ -90,16 +107,30 @@ export function App() {
   useEffect(() => {
     void refresh();
     void refreshSunday();
+    void refreshProjects();
     if (!bridge) return;
     const off = bridge.onProgress(({ id, line }) =>
       setProgress((p) => ({ ...p, [id]: [...(p[id] ?? []), line].slice(-200) })),
     );
+    const offProjects = bridge.projects?.onChanged?.(() => void refreshProjects());
     const timer = window.setInterval(() => void refresh(), 5000);
     return () => {
       off();
+      offProjects?.();
       window.clearInterval(timer);
     };
-  }, [refresh, refreshSunday]);
+  }, [refresh, refreshSunday, refreshProjects]);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setPaletteOpen((v) => !v);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
 
   // While Sunday runs, keep its status (and Hermes's gateway) fresh.
   const stage = sundayStage(sunday);
@@ -130,7 +161,49 @@ export function App() {
 
   const closeTab = (id: string) => {
     setTabs((t) => t.filter((x) => x !== id));
+    if (splitTabId === id) setSplitTabId(null);
     if (view.kind === "tab" && view.id === id) setView({ kind: "library" });
+  };
+
+  const openProjectChat = (proj: ProjectInfo | null) => {
+    setActiveProject(proj);
+    setDashboardPage(null);
+    setView({ kind: "sunday" });
+  };
+
+  const addProject = async () => {
+    if (!bridge?.projects) return;
+    try {
+      const res = await bridge.projects.add();
+      if (res?.canceled || !res?.project) return;
+      await refreshProjects();
+      openProjectChat(res.project);
+      notify(`Added project ${res.project.name}.`);
+    } catch (e) {
+      notify(errorText(e), true);
+    }
+  };
+
+  const pinProject = async (p: ProjectInfo) => {
+    if (!bridge?.projects) return;
+    try {
+      const res = await bridge.projects.add(p.root, p.name);
+      await refreshProjects();
+      if (res?.project) notify(`Pinned ${res.project.name}.`);
+    } catch (e) {
+      notify(errorText(e), true);
+    }
+  };
+
+  const removeProject = async (p: ProjectInfo) => {
+    if (!bridge?.projects) return;
+    try {
+      await bridge.projects.remove(p.id);
+      if (activeProject?.root === p.root) setActiveProject(null);
+      await refreshProjects();
+    } catch (e) {
+      notify(errorText(e), true);
+    }
   };
 
   // The engine's questions, one at a time, and agents asking to show an app.
@@ -207,7 +280,7 @@ export function App() {
       return;
     }
     // A new profile has no model yet: Hermes's own setup comes first.
-    setDashboardRoute(choice === "default" || choice === "fresh" ? "/models" : "/");
+    setDashboardPage(choice === "default" || choice === "fresh" ? "/models" : null);
     if (agentListing) await act(agentListing, "start", "Starting Sunday…");
   };
 
@@ -228,7 +301,7 @@ export function App() {
 
   /** One of Hermes's own pages, in Sunday's dashboard. */
   const openDashboardPage = async (route: string) => {
-    setDashboardRoute(route);
+    setDashboardPage(route);
     setView({ kind: "sunday" });
     if (stage === "start" && agentListing) await act(agentListing, "start", "Starting Sunday…");
   };
@@ -238,8 +311,20 @@ export function App() {
   const chosen = preferences.selectedAgent === SUNDAY_ID;
   const tabApp = view.kind === "tab" ? byId.get(view.id) : undefined;
   const detailApp = view.kind === "detail" ? byId.get(view.id) : undefined;
-  const showingDashboard = chosen && view.kind === "sunday" && stage === "running";
-  const showingAppTab = (tabApp?.status === "running" && tabApp.pid !== null) || showingDashboard;
+  const chatAvailable = chosen && view.kind === "sunday" && stage === "running";
+  const showingDashboard = chosen && view.kind === "sunday" && stage === "running" && dashboardPage !== null;
+  const showingChat = chosen && view.kind === "sunday" && stage === "running" && dashboardPage === null;
+  const splitApp = splitTabId ? byId.get(splitTabId) : undefined;
+  const splitActive = showingChat && !!splitApp && tabs.includes(splitApp.id);
+  const showingAppTab = (tabApp?.status === "running" && tabApp.pid !== null)
+    || showingDashboard
+    || showingChat
+    || (splitActive && splitApp?.status === "running" && splitApp.pid !== null);
+  const pinnedProjects = projects.filter((p) => p.pinned);
+  const discoveredProjects = projects.filter((p) => !p.pinned);
+  const splitOptions = tabs
+    .map((id) => byId.get(id))
+    .filter((a): a is Listing => !!a);
   const run = {
     onInstall: setInstalling,
     onStart: (a: Listing) => void act(a, "start", "Starting…"),
@@ -254,10 +339,48 @@ export function App() {
         <aside className="sidebar">
           <div className="brand"><span className="brand-mark" aria-hidden>◆</span>OpenAgora</div>
           <nav className="nav-list" aria-label="OpenAgora">
-            <NavButton active={view.kind === "sunday"} onClick={() => setView({ kind: "sunday" })}>Sunday</NavButton>
+            <NavButton active={view.kind === "sunday" && (!chosen || dashboardPage !== null || !chatAvailable)} onClick={() => openProjectChat(activeProject)}>Sunday</NavButton>
             <NavButton active={view.kind === "store" || (view.kind === "detail" && view.from === "store")} onClick={() => setView({ kind: "store" })}>Store</NavButton>
             <NavButton active={view.kind === "library" || (view.kind === "detail" && view.from === "library")} onClick={() => setView({ kind: "library" })}>Library</NavButton>
           </nav>
+          {chosen && (
+            <div className="sidebar-section">
+              <div className="sidebar-section-head">
+                <span>Projects</span>
+                <button type="button" className="icon-btn" title="Add project" aria-label="Add project" onClick={() => void addProject()}>+</button>
+              </div>
+              <nav className="nav-list" aria-label="Projects">
+                <NavButton
+                  active={view.kind === "sunday" && dashboardPage === null && activeProject === null}
+                  onClick={() => openProjectChat(null)}
+                >
+                  All Projects
+                </NavButton>
+                {pinnedProjects.map((p) => (
+                  <div key={p.id} className={view.kind === "sunday" && dashboardPage === null && activeProject?.root === p.root ? "nav tab active" : "nav tab"}>
+                    <button type="button" className="tab-open project-open" onClick={() => openProjectChat(p)} title={p.root}>
+                      <span className="project-name">{p.name}</span>
+                      {p.branch && <span className="project-branch">{p.branch}</span>}
+                    </button>
+                    <button type="button" className="tab-close" title={`Unpin ${p.name}`} aria-label={`Unpin ${p.name}`} onClick={() => void removeProject(p)}>×</button>
+                  </div>
+                ))}
+                {discoveredProjects.length > 0 && (
+                  <button type="button" className="nav muted-nav" onClick={() => setShowDiscovered((v) => !v)}>
+                    {showDiscovered ? "▾" : "▸"} Discovered ({discoveredProjects.length})
+                  </button>
+                )}
+                {showDiscovered && discoveredProjects.map((p) => (
+                  <div key={p.id} className={view.kind === "sunday" && dashboardPage === null && activeProject?.root === p.root ? "nav tab active" : "nav tab"}>
+                    <button type="button" className="tab-open project-open" onClick={() => openProjectChat(p)} title={`${p.sources.join(", ")} · ${p.root}`}>
+                      <span className="project-name">{p.name}</span>
+                    </button>
+                    <button type="button" className="tab-close" title={`Pin ${p.name}`} aria-label={`Pin ${p.name}`} onClick={() => void pinProject(p)}>+</button>
+                  </div>
+                ))}
+              </nav>
+            </div>
+          )}
           {tabs.length > 0 && (
             <nav className="nav-list open-apps" aria-label="Open apps">
               {tabs.map((id) => {
@@ -288,7 +411,7 @@ export function App() {
           {!bridge && <p className="notice">Preview: the engine runs in the desktop app.</p>}
           {loadError && <p className="notice error">Couldn’t read the store: {loadError}</p>}
 
-          {view.kind === "sunday" && (
+          {view.kind === "sunday" && !showingChat && (
             <SundayHome status={sunday} error={sundayError} listing={agentListing} chosen={chosen} decided={preferences.completed}
               busy={busy[SUNDAY_ID]}
               onChoose={() => void saveAgent(SUNDAY_ID)}
@@ -321,22 +444,66 @@ export function App() {
               back={view.from === "library" ? "Library" : "Store"} onBack={() => setView({ kind: view.from })} onUninstall={(a) => void act(a, "uninstall", a.role === "agent" ? "Removing Sunday…" : "Removing…")} />
           )}
 
-          {/* Sunday's dashboard stays loaded while you look at other pages. */}
-          {sunday && stage === "running" && (
-            <SundayDashboard key={`${sunday.pid}`} status={sunday} visible={showingDashboard} route={dashboardRoute}
-              busy={busy[SUNDAY_ID]} onConnect={() => setAskingConnect(true)} />
+          {/* Sunday's dashboard stays loaded while you look at its settings pages. */}
+          {sunday && stage === "running" && dashboardPage !== null && (
+            <SundayDashboard
+              key={`${sunday.pid}`}
+              status={sunday}
+              visible={showingDashboard}
+              route={dashboardPage}
+              busy={busy[SUNDAY_ID]}
+              onConnect={() => setAskingConnect(true)}
+              onBackToChat={() => setDashboardPage(null)}
+            />
           )}
 
-          {tabs.map((id) => {
-            const app = byId.get(id);
-            if (!app) return null;
-            const visible = view.kind === "tab" && view.id === id;
-            // An app can stop on its own (crash, quit elsewhere): its tab says so.
-            if (app.status !== "running" || app.pid === null) {
-              return <StoppedTab key={id} app={app} visible={visible} busy={busy[id]} onStart={() => void act(app, "start", "Starting…")} />;
-            }
-            return <AppTab key={`${id}:${app.pid}`} app={app} visible={visible} />;
-          })}
+          <div className={splitActive ? "workspace split" : (showingChat || view.kind === "tab") ? "workspace" : "workspace hidden"}>
+            {showingChat && (
+              <section className="pane chat-pane">
+                <ChatView
+                  status={sunday}
+                  project={activeProject}
+                  projects={projects}
+                  asks={asks}
+                  onAnswerAsk={(id, allowed, choice) => {
+                    setAsks((a) => a.filter((r) => r.id !== id));
+                    void bridge?.answerConfirm(id, allowed, choice);
+                  }}
+                  onOpenDashboard={(route) => void openDashboardPage(route ?? "/")}
+                  onConnect={() => setAskingConnect(true)}
+                  splitOptions={splitOptions.map((a) => ({ id: a.id, name: a.name }))}
+                  splitTabId={splitActive ? splitApp!.id : null}
+                  onToggleSplit={(id) => setSplitTabId(id)}
+                  onOpenCommandPalette={() => setPaletteOpen(true)}
+                  onAddProject={() => void addProject()}
+                />
+              </section>
+            )}
+
+            <div className={splitActive || view.kind === "tab" ? "pane tabs-pane" : "pane tabs-pane hidden"}>
+              {tabs.map((id) => {
+                const app = byId.get(id);
+                if (!app) return null;
+                const visible = (view.kind === "tab" && view.id === id) || (splitActive && splitApp?.id === id);
+                // An app can stop on its own (crash, quit elsewhere): its tab says so.
+                if (app.status !== "running" || app.pid === null) {
+                  return <StoppedTab key={id} app={app} visible={visible} busy={busy[id]} onStart={() => void act(app, "start", "Starting…")} />;
+                }
+                return (
+                  <AppTab
+                    key={`${id}:${app.pid}`}
+                    app={app}
+                    visible={visible}
+                    onSplitSunday={chosen && !(splitActive && splitApp?.id === id) ? () => {
+                      setSplitTabId(id);
+                      setDashboardPage(null);
+                      setView({ kind: "sunday" });
+                    } : undefined}
+                  />
+                );
+              })}
+            </div>
+          </div>
         </main>
 
         {/* The macOS title bar is hidden, so the top of the content area is a
@@ -354,13 +521,40 @@ export function App() {
           }} />
         )}
         {askingConnect && <ConnectDialog onCancel={() => setAskingConnect(false)} onConnect={() => void connectSunday(true)} />}
-        {asks.length > 0 && (
+        {asks.length > 0 && !showingChat && (
           <AgentConfirm key={asks[0].id} request={asks[0]} waiting={asks.length - 1} onAnswer={(allowed, choice) => {
             const request = asks[0];
             setAsks((a) => a.filter((r) => r.id !== request.id));
             void bridge?.answerConfirm(request.id, allowed, choice);
           }} />
         )}
+        <CommandPalette
+          open={paletteOpen}
+          projects={projects}
+          apps={apps}
+          openTabs={tabs}
+          splitTabId={splitActive ? splitApp!.id : null}
+          onClose={() => setPaletteOpen(false)}
+          onSelectProject={(p) => openProjectChat(p)}
+          onAddProject={() => void addProject()}
+          onOpenAppTab={(app) => {
+            if (tabs.includes(app.id)) setView({ kind: "tab", id: app.id });
+            else if (app.status === "running") openTab(app.id);
+            else void act(app, "start", "Starting…");
+          }}
+          onToggleSplit={(id) => {
+            setSplitTabId(id);
+            if (id) {
+              setDashboardPage(null);
+              setView({ kind: "sunday" });
+            }
+          }}
+          onOpenSettings={(tab) => {
+            if (tab) setSettingsTab(tab);
+            setView({ kind: "settings" });
+          }}
+          onOpenDashboard={(route) => void openDashboardPage(route)}
+        />
         {toast}
       </div>
     </NotifyProvider>

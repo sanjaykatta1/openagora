@@ -64,6 +64,12 @@ pub struct Snapshot {
     /// What Sunday was last told about background mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background: Option<String>,
+    /// What Sunday was last told about the active/pinned project workspace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    /// Conversation history length seen last turn (used to detect compaction).
+    #[serde(default)]
+    pub history_len: usize,
 }
 
 /// The hook's answer for one turn.
@@ -147,16 +153,26 @@ pub fn for_turn(
     let session = payload["session_id"].as_str().unwrap_or_default();
     let first = payload["extra"]["is_first_turn"].as_bool().unwrap_or(false);
     let new_session = first || session.is_empty();
-    let before: Snapshot = if new_session {
+    let loaded_before: Snapshot = if new_session {
         Snapshot::default()
     } else {
         state::read(&session_file(&engine.paths, client, session))?.unwrap_or_default()
+    };
+    let history = hook_history(payload);
+    let hist_len = history.map(|h| h.len()).unwrap_or(0);
+    let rotated = !first && hook_parent_session(payload).is_some() && loaded_before.called_at > 0;
+    let compacted = !first && history.is_some_and(|h| detect_compaction(h, &loaded_before));
+    let reset_context = first || rotated || compacted;
+    let before = if reset_context {
+        Snapshot::default()
+    } else {
+        loaded_before
     };
     let now = state::now();
     let mut lines = Vec::new();
 
     let apps = apps(engine, catalog);
-    if first || apps != before.apps {
+    if reset_context || apps != before.apps {
         if apps.is_empty() {
             lines.push("Apps installed in OpenAgora: none yet.".to_string());
         } else {
@@ -165,7 +181,7 @@ pub fn for_turn(
     }
 
     let coding = coding_agents(&engine.paths);
-    if (first && !coding.is_empty()) || (!first && coding != before.agents) {
+    if (reset_context && !coding.is_empty()) || (!reset_context && coding != before.agents) {
         if coding.is_empty() {
             lines.push("No coding agents are set up to take work from you any more.".to_string());
         } else {
@@ -173,6 +189,18 @@ pub fn for_turn(
                 "Coding agents and apps you can send things to (send_to, start_task): {}.",
                 coding.join("; ")
             ));
+        }
+    }
+
+    let local = is_local(payload);
+    let project_line = if local {
+        crate::projects::context_summary(&engine.paths, hook_cwd(payload))
+    } else {
+        None
+    };
+    if let Some(proj) = &project_line {
+        if reset_context || before.project.as_ref() != Some(proj) {
+            lines.push(proj.clone());
         }
     }
 
@@ -196,7 +224,6 @@ pub fn for_turn(
 
     // What's on this computer's screen and desk is only for chats on this
     // computer, never a messaging channel.
-    let local = is_local(payload);
     let shared: Vec<desk::Item> = if local {
         desk::list(&engine.paths)?
             .into_iter()
@@ -218,7 +245,7 @@ pub fn for_turn(
             .collect();
         let mut line = format!(
             "{} {}. See them with desk_get.",
-            if first {
+            if reset_context {
                 "On the desk:"
             } else {
                 "New on the desk:"
@@ -285,6 +312,8 @@ pub fn for_turn(
         called_at,
         desk: told,
         background,
+        project: project_line,
+        history_len: hist_len,
     });
     let text = (!lines.is_empty()).then(|| {
         format!(
@@ -293,6 +322,57 @@ pub fn for_turn(
         )
     });
     Ok(Turn { text, snapshot })
+}
+
+fn hook_cwd(payload: &Value) -> Option<&str> {
+    payload["cwd"]
+        .as_str()
+        .or_else(|| payload["extra"]["cwd"].as_str())
+        .filter(|s| !s.trim().is_empty())
+}
+
+fn hook_parent_session(payload: &Value) -> Option<&str> {
+    payload["parent_session_id"]
+        .as_str()
+        .or_else(|| payload["extra"]["parent_session_id"].as_str())
+        .filter(|s| !s.trim().is_empty())
+}
+
+fn hook_history(payload: &Value) -> Option<&Vec<Value>> {
+    payload["conversation_history"]
+        .as_array()
+        .or_else(|| payload["extra"]["conversation_history"].as_array())
+}
+
+fn history_has_text(history: &[Value], needle: &str) -> bool {
+    history.iter().any(|msg| {
+        if let Some(s) = msg["content"].as_str() {
+            return s.contains(needle);
+        }
+        if let Some(arr) = msg["content"].as_array() {
+            return arr
+                .iter()
+                .filter_map(|p| p["text"].as_str())
+                .any(|t| t.contains(needle));
+        }
+        false
+    })
+}
+
+fn detect_compaction(history: &[Value], before: &Snapshot) -> bool {
+    if before.history_len > 0 && history.len() < before.history_len {
+        return true;
+    }
+    if history_has_text(history, "<context_summary>")
+        || history_has_text(history, "[CONTEXT COMPACTED]")
+        || history_has_text(history, "[CONVERSATION SUMMARY]")
+    {
+        return true;
+    }
+    if before.history_len > 2 && !history_has_text(history, "[OpenAgora, the current state.") {
+        return true;
+    }
+    false
 }
 
 /// Remembers what Sunday was told in this turn's session, for its next turn.
@@ -321,5 +401,131 @@ fn forget_old(current: &std::path::Path) {
         if old && entry.path() != current {
             let _ = fs::remove_file(entry.path());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_compaction_by_shrink_summary_or_missing_marker() {
+        let before = Snapshot {
+            history_len: 8,
+            ..Snapshot::default()
+        };
+        assert!(detect_compaction(
+            &[serde_json::json!({"role": "user", "content": "[OpenAgora, the current state.]"})],
+            &before
+        ));
+        assert!(detect_compaction(
+            &[
+                serde_json::json!({"role": "system", "content": "<context_summary>...</context_summary>"})
+            ],
+            &Snapshot::default()
+        ));
+        assert!(detect_compaction(
+            &vec![serde_json::json!({"role": "user", "content": "regular"}); 8],
+            &before
+        ));
+        assert!(!detect_compaction(
+            &vec![
+                serde_json::json!({"role": "user", "content": "[OpenAgora, the current state.]"});
+                8
+            ],
+            &before
+        ));
+    }
+
+    #[test]
+    fn for_turn_emits_project_and_recovers_after_compaction() {
+        let nanos = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("openagora-context-test-{nanos}"));
+        let data = base.join("data");
+        let home = base.join("home");
+        let repo = base.join("repo-x");
+        fs::create_dir_all(&data).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&repo).unwrap();
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["init", "-b", "feat/acp"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+
+        let paths = Paths { root: data.clone() };
+        let engine = Engine {
+            paths: paths.clone(),
+            os: crate::manifest::Os::current().unwrap_or(crate::manifest::Os::Macos),
+            arch: crate::manifest::Arch::current(),
+        };
+        let catalog = Catalog::load(&base.join("missing-catalog")).unwrap_or_else(|_| Catalog {
+            listings: Default::default(),
+        });
+        let added = crate::projects::add_at(&paths, &home, &repo, None).unwrap();
+
+        let p1 = serde_json::json!({
+            "session_id": "acp-1",
+            "cwd": added.root,
+            "extra": {
+                "is_first_turn": true,
+                "platform": "acp",
+                "conversation_history": [
+                    {"role": "user", "content": "hi"}
+                ]
+            }
+        });
+        let t1 = for_turn(&engine, &catalog, "sunday", &p1, &Live::default()).unwrap();
+        let text1 = t1.text.as_deref().unwrap();
+        assert!(
+            text1.contains("Active project workspace: repo-x"),
+            "{text1}"
+        );
+        assert!(text1.contains("feat/acp"), "{text1}");
+        remember(&paths, "sunday", &p1, t1.snapshot.as_ref().unwrap()).unwrap();
+
+        // Next turn without compaction emits nothing.
+        let p2 = serde_json::json!({
+            "session_id": "acp-1",
+            "cwd": added.root,
+            "extra": {
+                "is_first_turn": false,
+                "platform": "acp",
+                "conversation_history": [
+                    {"role": "user", "content": "[OpenAgora, the current state.]\nhi"},
+                    {"role": "assistant", "content": "ok"}
+                ]
+            }
+        });
+        let t2 = for_turn(&engine, &catalog, "sunday", &p2, &Live::default()).unwrap();
+        assert!(t2.text.is_none());
+        remember(&paths, "sunday", &p2, t2.snapshot.as_ref().unwrap()).unwrap();
+
+        // Compaction removes the earlier OpenAgora state marker -> context re-emitted cleanly.
+        let p3 = serde_json::json!({
+            "session_id": "acp-1",
+            "cwd": added.root,
+            "extra": {
+                "is_first_turn": false,
+                "platform": "acp",
+                "conversation_history": [
+                    {"role": "user", "content": "<context_summary>summary only</context_summary>"}
+                ]
+            }
+        });
+        let t3 = for_turn(&engine, &catalog, "sunday", &p3, &Live::default()).unwrap();
+        assert!(
+            t3.text
+                .as_deref()
+                .unwrap()
+                .contains("Active project workspace: repo-x")
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

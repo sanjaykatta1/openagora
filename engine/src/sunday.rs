@@ -530,6 +530,10 @@ const SKILLS: &[(&str, &str)] = &[
         "openagora/openagora-memory/SKILL.md",
         include_str!("../../sunday/skills/openagora-memory/SKILL.md"),
     ),
+    (
+        "openagora/openagora-projects/SKILL.md",
+        include_str!("../../sunday/skills/openagora-projects/SKILL.md"),
+    ),
 ];
 
 /// The hook command Hermes runs before each of Sunday's replies.

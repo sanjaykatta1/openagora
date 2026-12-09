@@ -94,6 +94,7 @@ function freshFakeState(overrides = {}) {
     present: false, installed: false, adopted: false, clean: false, version: '0.21.6',
     setup: 'unknown', running: false, dashboardUrl: null, pid: null, connected: false,
     extraApps: [], calls: [], grants: [], never: [], agents: [], connections: [], audit: [],
+    projects: [], deskItems: [], acpAvailable: true, acpSessions: [],
     background: { on: false, paused: false, keep_days: 7, captures: 0, bytes: 0 },
     memory: {
       provider: null, digest: false, sessions: [],
@@ -132,7 +133,7 @@ async function launch({ directory, fake, daemon }) {
 /** Swaps the engine-backed IPC handlers for a fake that keeps its state in
  *  globalThis.fake inside the main process. */
 async function installFakeEngine(app, state) {
-  await app.evaluate(({ ipcMain }, initial) => {
+  await app.evaluate(({ ipcMain, BrowserWindow }, initial) => {
     globalThis.fake = initial;
     const f = () => globalThis.fake;
     const listing = () => ({
@@ -258,6 +259,95 @@ async function installFakeEngine(app, state) {
       return ok;
     });
     handle('launch-agent', (_e, id, action) => { f().calls.push(['launch-agent', id, action]); });
+
+    const broadcast = (channel, ...args) => {
+      for (const w of BrowserWindow.getAllWindows()) {
+        if (!w.isDestroyed()) w.webContents.send(channel, ...args);
+      }
+    };
+    const acpState = () => (f().acpAvailable
+      ? { state: 'ready', available: true, error: null, protocolVersion: 1, agentInfo: { name: 'hermes-agent', version: f().version } }
+      : { state: 'unavailable', available: false, error: 'Hermes ACP unavailable in test', protocolVersion: null, agentInfo: null });
+    handle('projects-list', () => ({ projects: f().projects }));
+    handle('projects-add', (_e, targetPath, name) => {
+      const p = targetPath || f().pickProjectPath;
+      if (!p) return { canceled: true };
+      const baseName = String(p).replace(/[\\/]+$/, '').split(/[\\/]/).pop() || 'project';
+      const proj = {
+        id: (name || baseName).toLowerCase().replace(/[^a-z0-9]+/g, '-'),
+        name: name || baseName,
+        root: p, pinned: true, exists: true, branch: 'main', worktrees: [],
+        sources: ['pinned'], session_count: 2, last_activity: 1760000000,
+      };
+      f().projects = [proj, ...f().projects.filter((x) => x.root !== p)];
+      f().calls.push(['projects-add', p]);
+      broadcast('projects-changed');
+      return { project: proj };
+    });
+    handle('projects-remove', (_e, id) => {
+      f().calls.push(['projects-remove', id]);
+      f().projects = f().projects.filter((p) => p.id !== id);
+      broadcast('projects-changed');
+      return { removed: true };
+    });
+    handle('projects-brief', (_e, id) => {
+      const proj = f().projects.find((p) => p.id === id) ?? f().projects[0];
+      return { brief: { project: proj, dirty_files: [' M src/app.ts'], recent_commits: [{ sha: 'deadbeef1234', author_ts: 1760000000, subject: 'Initial commit' }], docs: [], recent_sessions: [] } };
+    });
+    handle('projects-search', (_e, query) => ({ results: { query, sessions: [], commits: [] } }));
+    handle('desk-list', () => ({ items: f().deskItems }));
+    handle('desk-remove', (_e, id) => {
+      f().calls.push(['desk-remove', id]);
+      f().deskItems = f().deskItems.filter((i) => i.id !== id);
+      broadcast('desk-changed');
+      return { removed: true };
+    });
+    handle('acp-status', () => acpState());
+    handle('acp-start', () => { broadcast('acp-status', acpState()); return acpState(); });
+    handle('acp-global-cwd', () => '/tmp/openagora-all-projects');
+    handle('acp-list-sessions', (_e, cwd) => ({ sessions: f().acpSessions.filter((s) => !cwd || s.cwd === cwd) }));
+    handle('acp-new-session', (_e, cwd) => {
+      const sessionId = `fake-acp-${(f().acpSessions.length || 0) + 1}`;
+      const created = { sessionId, cwd: cwd || '/tmp/openagora-all-projects', title: 'New chat' };
+      f().acpSessions.unshift(created);
+      return {
+        sessionId,
+        models: { currentModelId: 'gpt-5', availableModels: [{ modelId: 'gpt-5', name: 'GPT-5' }] },
+        modes: { currentModeId: 'default', availableModes: [{ id: 'default', name: 'Default' }, { id: 'accept_edits', name: 'Accept Edits' }] },
+      };
+    });
+    handle('acp-load-session', () => ({
+      models: { currentModelId: 'gpt-5', availableModels: [{ modelId: 'gpt-5', name: 'GPT-5' }] },
+      modes: { currentModeId: 'default', availableModes: [{ id: 'default', name: 'Default' }, { id: 'accept_edits', name: 'Accept Edits' }] },
+    }));
+    handle('acp-prompt', async (_e, sessionId, prompt) => {
+      f().calls.push(['acp-prompt', sessionId, prompt]);
+      const reply = f().acpReply;
+      if (reply && typeof reply === 'object') {
+        if (reply.thought) {
+          broadcast('acp-update', { sessionId, update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: reply.thought } } });
+        }
+        if (reply.toolCall) {
+          broadcast('acp-update', { sessionId, update: { sessionUpdate: 'tool_call', ...reply.toolCall, status: 'in_progress' } });
+          await new Promise((r) => setTimeout(r, 20));
+          broadcast('acp-update', { sessionId, update: { sessionUpdate: 'tool_call_update', toolCallId: reply.toolCall.toolCallId, status: 'completed' } });
+        }
+        if (reply.text) {
+          broadcast('acp-update', { sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: reply.text } } });
+        }
+        return { stopReason: 'end_turn' };
+      }
+      broadcast('acp-update', { sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Fake ACP reply.' } } });
+      return { stopReason: 'end_turn' };
+    });
+    handle('acp-cancel', (_e, sessionId) => { f().calls.push(['acp-cancel', sessionId]); });
+    handle('acp-set-model', (_e, sessionId, modelId) => { f().calls.push(['acp-set-model', sessionId, modelId]); });
+    handle('acp-set-mode', (_e, sessionId, modeId) => { f().calls.push(['acp-set-mode', sessionId, modeId]); });
+    handle('acp-answer-permission', (_e, requestId, optionId) => {
+      f().calls.push(['acp-answer-permission', requestId, optionId]);
+      broadcast('acp-permission-done', requestId);
+      return true;
+    });
   }, state);
 }
 

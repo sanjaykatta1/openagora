@@ -3,14 +3,11 @@
 // Sunday can see of the window the shortcut was pressed over. The user's
 // choices here go to the engine, which keeps them and enforces them.
 import { useCallback, useEffect, useRef, useState } from "react";
-import { bridge, errorText, type ConfirmRequest, type ShortcutState, type SundayStatus } from "./api";
+import { bridge, errorText, type ConfirmRequest, type ProjectInfo, type ShortcutState, type SundayStatus } from "./api";
+import { ChatView } from "./ChatView";
 import { AgentConfirm } from "./Confirm";
-import { dashboardUrl, PROVIDER_NOTICE } from "./Sunday";
-import { useToast } from "./ui";
-
-/** The most the desk takes in one file, and in one go (the engine checks too). */
-const DESK_MAX_BYTES = 20 * 1024 * 1024;
-const DESK_MAX_FILES = 10;
+import { PROVIDER_NOTICE } from "./Sunday";
+import { DESK_MAX_BYTES, DESK_MAX_FILES, useToast } from "./ui";
 
 type CaptureOptions = { allow?: "once" | "always"; key?: string; pick?: boolean };
 
@@ -63,6 +60,8 @@ function Seeing(props: { state: ShortcutState | null; busy: boolean; onCapture: 
 export function Panel() {
   const [toast, notify] = useToast();
   const [status, setStatus] = useState<SundayStatus | null>(null);
+  const [projects, setProjects] = useState<ProjectInfo[]>([]);
+  const [activeProject, setActiveProject] = useState<ProjectInfo | null>(null);
   const [state, setState] = useState<ShortcutState | null>(null);
   const [asks, setAsks] = useState<ConfirmRequest[]>([]);
   const [busy, setBusy] = useState(false);
@@ -72,6 +71,10 @@ export function Panel() {
   const refresh = useCallback(async () => {
     if (!bridge) return;
     try { setStatus(await bridge.sundayStatus()); } catch { setStatus(null); }
+    try {
+      const res = await bridge.projects.list();
+      setProjects(res?.projects ?? []);
+    } catch { /* ignore if daemon not ready */ }
   }, []);
 
   useEffect(() => {
@@ -79,9 +82,10 @@ export function Panel() {
     void refresh();
     void bridge.panel.state().then((s) => s && setState(s));
     const offState = bridge.panel.onState((s) => { setState(s); void refresh(); });
+    const offProjects = bridge.projects.onChanged(() => void refresh());
     const offAsk = bridge.onConfirm((request) => setAsks((a) => [...a, request]));
     const offDone = bridge.onConfirmDone((id) => setAsks((a) => a.filter((r) => r.id !== id)));
-    return () => { offState(); offAsk(); offDone(); };
+    return () => { offState(); offProjects(); offAsk(); offDone(); };
   }, [refresh]);
 
   useEffect(() => {
@@ -118,7 +122,7 @@ export function Panel() {
     }, files.length === 1 ? "Put the file on the desk for Sunday." : `Put ${files.length} files on the desk for Sunday.`);
   };
 
-  const running = status?.dashboard === "running" && !!status.url;
+  const running = status?.dashboard === "running";
   return (
     <div className={dragging ? "panel-shell dragging" : "panel-shell"}
       onDragOver={(e) => { e.preventDefault(); setDragging(true); }}
@@ -134,7 +138,20 @@ export function Panel() {
       <Seeing state={state} busy={busy} onCapture={(options) => void captureNow(options)} />
       <div className="panel-body">
         {!bridge ? <p className="empty">Sunday’s panel runs in the desktop app.</p>
-          : running ? <webview key={status!.pid ?? 0} src={dashboardUrl(status!.url!, "/chat", status!.profile)} partition="persist:sunday" className="webview" />
+          : running ? (
+            <ChatView
+              compact
+              status={status}
+              project={activeProject}
+              projects={projects}
+              onSelectProject={setActiveProject}
+              asks={asks}
+              onAnswerAsk={(id, allowed, choice) => {
+                setAsks((a) => a.filter((r) => r.id !== id));
+                void bridge?.answerConfirm(id, allowed, choice);
+              }}
+            />
+          )
           : status?.setup === "ready" ? <div className="empty">
             <button className="btn primary" onClick={() => void share(async () => {
               const result = await bridge!.start(status.id);
@@ -152,7 +169,7 @@ export function Panel() {
         <input ref={picker} type="file" multiple hidden onChange={(e) => { addFiles([...(e.target.files ?? [])]); e.target.value = ""; }} />
       </footer>
       {toast}
-      {asks.length > 0 && (
+      {asks.length > 0 && !running && (
         <AgentConfirm key={asks[0].id} request={asks[0]} waiting={asks.length - 1} onAnswer={(allowed, choice) => {
           const request = asks[0];
           setAsks((a) => a.filter((r) => r.id !== request.id));

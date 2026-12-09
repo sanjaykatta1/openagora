@@ -277,10 +277,7 @@ export interface TabEvent {
 }
 
 export interface SettingsSnapshot {
-  sunday: SundayStatus | null;
   broker: BrokerState;
-  codingAgents: CodingAgentsState;
-  memory: MemoryState | null;
   background: BackgroundStatus;
   audit: AuditEntry[];
 }

@@ -123,15 +123,22 @@ test('EngineLink negotiates capabilities and receives push notifications', async
   }
 });
 
-test('EngineLink waitCapabilities times out cleanly when daemon omits capabilities', async () => {
-  const srv = await startSocketServer((_socket, _msg) => {});
+test('EngineLink waitCapabilities times out cleanly once and accepts late capabilities', async () => {
+  let socketRef;
+  const seenCaps = [];
+  const srv = await startSocketServer((socket, msg) => {
+    if (msg.hello) socketRef = socket;
+  });
   let link;
   try {
     let resolveConnected;
     const connected = new Promise((r) => { resolveConnected = r; });
     link = new EngineLink(
       async () => srv.address,
-      baseEvents({ connected: (yes) => { if (yes) resolveConnected(); } }),
+      baseEvents({
+        connected: (yes) => { if (yes) resolveConnected(); },
+        capabilities: (methods) => { seenCaps.push(methods); },
+      }),
       50,
     );
     link.start();
@@ -141,6 +148,22 @@ test('EngineLink waitCapabilities times out cleanly when daemon omits capabiliti
     assert.ok(Date.now() - startedAt < 500);
     assert.equal(link.hasCapabilities, false);
     assert.equal(link.supports('catalog/list'), false);
+
+    // Subsequent calls must not pay another timeout penalty or leak waiters.
+    const secondStart = Date.now();
+    await Promise.all([link.waitCapabilities(500), link.waitCapabilities(500)]);
+    assert.ok(Date.now() - secondStart < 50);
+
+    // Late capability advertisement still populates supported daemon methods.
+    socketRef.write(JSON.stringify({
+      jsonrpc: '2.0',
+      method: 'daemon/capabilities',
+      params: { methods: ['catalog/list'] },
+    }) + '\n');
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(link.hasCapabilities, true);
+    assert.equal(link.supports('catalog/list'), true);
+    assert.deepEqual(seenCaps, [['catalog/list']]);
   } finally {
     link?.stop();
     await srv.close();

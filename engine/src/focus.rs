@@ -164,8 +164,7 @@ mod os {
         ) -> Boolean;
         fn CFStringGetLength(the_string: CFStringRef) -> CFIndex;
         fn CFStringGetMaximumSizeForEncoding(length: CFIndex, encoding: u32) -> CFIndex;
-        fn CFNumberGetValue(number: CFNumberRef, the_type: i32, value_ptr: *mut c_void)
-        -> Boolean;
+        fn CFNumberGetValue(number: CFNumberRef, the_type: i32, value_ptr: *mut c_void) -> Boolean;
     }
 
     #[link(name = "CoreGraphics", kind = "framework")]
@@ -233,8 +232,7 @@ mod os {
     }
 
     const MAX_APP_CACHE: usize = 128;
-    static APP_CACHE: Mutex<Option<HashMap<u32, (Option<ProcStamp>, AppMeta)>>> =
-        Mutex::new(None);
+    static APP_CACHE: Mutex<Option<HashMap<u32, (Option<ProcStamp>, AppMeta)>>> = Mutex::new(None);
 
     struct ObjcSelectors {
         running_app_with_pid: *const c_void,
@@ -270,15 +268,25 @@ mod os {
         }
         let fast = unsafe { CFStringGetCStringPtr(raw, K_CF_STRING_ENCODING_UTF8) };
         if !fast.is_null() {
-            return Some(unsafe { CStr::from_ptr(fast) }.to_string_lossy().into_owned());
+            return Some(
+                unsafe { CStr::from_ptr(fast) }
+                    .to_string_lossy()
+                    .into_owned(),
+            );
         }
         let len = unsafe { CFStringGetLength(raw) };
         let cap = unsafe { CFStringGetMaximumSizeForEncoding(len, K_CF_STRING_ENCODING_UTF8) }
             .max(0) as usize
             + 1;
         let mut buf = vec![0i8; cap];
-        if unsafe { CFStringGetCString(raw, buf.as_mut_ptr(), cap as CFIndex, K_CF_STRING_ENCODING_UTF8) }
-            != 0
+        if unsafe {
+            CFStringGetCString(
+                raw,
+                buf.as_mut_ptr(),
+                cap as CFIndex,
+                K_CF_STRING_ENCODING_UTF8,
+            )
+        } != 0
         {
             return Some(
                 unsafe { CStr::from_ptr(buf.as_ptr()) }
@@ -349,8 +357,11 @@ mod os {
         let raw_pid = libc::pid_t::try_from(pid).ok()?;
         let sel = selectors();
         let class: *const c_void = &raw const NS_RUNNING_APPLICATION_CLASS;
-        let msg_with_pid: unsafe extern "C" fn(*const c_void, *const c_void, libc::pid_t) -> *const c_void =
-            unsafe { std::mem::transmute(objc_msgSend as *const ()) };
+        let msg_with_pid: unsafe extern "C" fn(
+            *const c_void,
+            *const c_void,
+            libc::pid_t,
+        ) -> *const c_void = unsafe { std::mem::transmute(objc_msgSend as *const ()) };
         let msg_obj: unsafe extern "C" fn(*const c_void, *const c_void) -> *const c_void =
             unsafe { std::mem::transmute(objc_msgSend as *const ()) };
         let app = unsafe { msg_with_pid(class, sel.running_app_with_pid, raw_pid) };
@@ -400,8 +411,7 @@ mod os {
         let _pool = AutoreleasePool::push();
         let list_ref = unsafe {
             CGWindowListCopyWindowInfo(
-                K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY
-                    | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS,
+                K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS,
                 K_CG_NULL_WINDOW_ID,
             )
         };

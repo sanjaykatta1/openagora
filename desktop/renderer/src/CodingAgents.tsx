@@ -2,7 +2,7 @@
 // that take work. Connecting an agent runs the agent's own commands, shown
 // first; connecting an app opens the app's own approval page. The engine does
 // both, and writes them to the audit log.
-import { memo, useState } from "react";
+import { memo, useCallback, useState } from "react";
 import { bridge, type App, type CodingAgent, type CodingAgentsState } from "./api";
 import { Commands, Dialog, Row, useAction, useEngine, useNotify } from "./ui";
 
@@ -18,15 +18,21 @@ interface Asking {
 export const CodingAgentsSettings = memo(function CodingAgentsSettings(props: {
   apps: App[];
   initial?: CodingAgentsState | null;
-  ready?: boolean;
+  revalidate?: boolean;
   onUpdate?: (value: CodingAgentsState) => void;
+  onMutate?: () => void;
 }) {
+  const { onMutate } = props;
   const [state, reload] = useEngine((b) => b.codingAgents.state(), {
     initial: props.initial,
-    ready: props.ready,
+    revalidate: props.revalidate,
     onUpdate: props.onUpdate,
   });
-  const { run, busy } = useAction(reload);
+  const after = useCallback(async () => {
+    await reload();
+    onMutate?.();
+  }, [reload, onMutate]);
+  const { run, busy } = useAction(after);
   const notify = useNotify();
   const [asking, setAsking] = useState<Asking | null>(null);
   if (!bridge || !state) return null;

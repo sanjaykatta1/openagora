@@ -114,7 +114,9 @@ pub fn read(paths: &Paths, limit: usize) -> Result<Vec<Entry>> {
             let Some(nl) = buf[..end].iter().rposition(|&b| b == b'\n') else {
                 break;
             };
-            let slice = buf[nl + 1..end].strip_suffix(b"\r").unwrap_or(&buf[nl + 1..end]);
+            let slice = buf[nl + 1..end]
+                .strip_suffix(b"\r")
+                .unwrap_or(&buf[nl + 1..end]);
             if let Ok(entry) = serde_json::from_slice::<Entry>(slice) {
                 reversed.push(entry);
             }
@@ -162,7 +164,11 @@ mod tests {
 
         // Verify limit + chunked reverse scan order.
         for i in 0..250 {
-            record(&paths, &Entry::new("sunday", "ping", &format!("target-{i}"))).unwrap();
+            record(
+                &paths,
+                &Entry::new("sunday", "ping", &format!("target-{i}")),
+            )
+            .unwrap();
         }
         let newest_two = read(&paths, 2).unwrap();
         assert_eq!(newest_two.len(), 2);

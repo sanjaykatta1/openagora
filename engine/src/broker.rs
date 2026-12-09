@@ -204,9 +204,7 @@ impl Rule {
     fn matches_normalized(&self, source: &NormalizedSource) -> bool {
         let by_app = self.apps.iter().map(|a| normalize(a)).any(|a| {
             !a.is_empty()
-                && (a == source.app
-                    || a == source.key
-                    || source.exe.as_deref() == Some(a.as_str()))
+                && (a == source.app || a == source.key || source.exe.as_deref() == Some(a.as_str()))
         });
         let by_title = source.title.as_deref().is_some_and(|title| {
             self.titles

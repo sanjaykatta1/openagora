@@ -228,9 +228,8 @@ mod tests {
             vec![json!({"name": "echo", "inputSchema": {"type": "object"}})]
         }
         fn call(&self, _: &Client, name: &str, arguments: &Value) -> Option<ToolResult> {
-            (name == "echo").then(|| {
-                ToolResult::text(arguments["text"].as_str().unwrap_or_default())
-            })
+            (name == "echo")
+                .then(|| ToolResult::text(arguments["text"].as_str().unwrap_or_default()))
         }
     }
 

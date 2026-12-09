@@ -39,11 +39,13 @@ const what = (action: string) => WHAT[action] ?? action.replace(/_/g, " ");
 export const ActivitySettings = memo(function ActivitySettings(props: {
   initial?: AuditEntry[] | null;
   ready?: boolean;
+  revalidate?: boolean;
   onUpdate?: (value: AuditEntry[]) => void;
 }) {
   const [entries, reload] = useEngine((b) => b.auditLog(), {
     initial: props.initial,
     ready: props.ready,
+    revalidate: props.revalidate,
     onUpdate: props.onUpdate,
   });
   const [client, setClient] = useState("all");

@@ -2,8 +2,7 @@
 // While on, OpenAgora keeps what the apps Sunday may always see show, on this
 // computer, for Sunday to search; it can be paused, kept for fewer or more
 // days, and cleared. The engine keeps and enforces all of it.
-import { memo, useEffect } from "react";
-import { useState } from "react";
+import { memo, useCallback, useEffect, useState } from "react";
 import { bridge, type BackgroundState, type BackgroundStatus } from "./api";
 import { PROVIDER_NOTICE } from "./Sunday";
 import { Dialog, Row, SwitchRow, useAction, useEngine } from "./ui";
@@ -29,9 +28,11 @@ export const BackgroundSettings = memo(function BackgroundSettings(props: {
   onChange: (state: BackgroundState) => void;
   initial?: BackgroundStatus | null;
   ready?: boolean;
+  revalidate?: boolean;
   onUpdate?: (value: BackgroundStatus) => void;
+  onMutate?: () => void;
 }) {
-  const { onChange, onUpdate } = props;
+  const { onChange, onUpdate, onMutate } = props;
   const [status, reload] = useEngine(async (b) => {
     const next = await b.background.status();
     onChange(toIndicator(next));
@@ -39,6 +40,7 @@ export const BackgroundSettings = memo(function BackgroundSettings(props: {
   }, {
     initial: props.initial,
     ready: props.ready,
+    revalidate: props.revalidate,
     onUpdate,
   });
   useEffect(() => {
@@ -47,7 +49,11 @@ export const BackgroundSettings = memo(function BackgroundSettings(props: {
   useEffect(() => {
     return bridge?.onBackgroundChanged?.(() => void reload());
   }, [reload]);
-  const { run, busy } = useAction(reload);
+  const after = useCallback(async () => {
+    await reload();
+    onMutate?.();
+  }, [reload, onMutate]);
+  const { run, busy } = useAction(after);
   const [asking, setAsking] = useState<"on" | "clear" | null>(null);
   if (!bridge || !status) return null;
   const state = toIndicator(status);

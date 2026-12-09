@@ -135,7 +135,8 @@ async function grabberWindow(): Promise<BrowserWindow> {
 
 /** Runs in the hidden page: one frame of the granted window, resized to
  *  `maxEdge` and encoded once (PNG, or JPEG when large). */
-function grabFrameScript(maxEdge: number): string {
+export function grabFrameScript(maxEdge: number): string {
+  const edge = Number.isFinite(maxEdge) ? Math.max(64, Math.min(4096, Math.round(maxEdge))) : 1920;
   return `(async () => {
     let stream;
     try {
@@ -169,18 +170,20 @@ function grabFrameScript(maxEdge: number): string {
         await new Promise((r) => setTimeout(r, 150));
       }
       if (!frame) throw new Error("the capture came back empty");
-      const srcW = frame.displayWidth || frame.codedWidth;
-      const srcH = frame.displayHeight || frame.codedHeight;
+      // ImageCapture.grabFrame() returns an ImageBitmap (width/height); fall back
+      // to VideoFrame fields if a platform implementation supplies those instead.
+      const srcW = frame.width || frame.displayWidth || frame.codedWidth;
+      const srcH = frame.height || frame.displayHeight || frame.codedHeight;
       if (!srcW || !srcH) throw new Error("the capture came back empty");
       let width = srcW;
       let height = srcH;
-      if (Math.max(srcW, srcH) > ${maxEdge}) {
+      if (Math.max(srcW, srcH) > ${edge}) {
         if (srcW >= srcH) {
-          width = ${maxEdge};
-          height = Math.max(1, Math.round((srcH * ${maxEdge}) / srcW));
+          width = ${edge};
+          height = Math.max(1, Math.round((srcH * ${edge}) / srcW));
         } else {
-          height = ${maxEdge};
-          width = Math.max(1, Math.round((srcW * ${maxEdge}) / srcH));
+          height = ${edge};
+          width = Math.max(1, Math.round((srcW * ${edge}) / srcH));
         }
       }
       const canvas = new OffscreenCanvas(width, height);

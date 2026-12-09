@@ -31,13 +31,15 @@ export function useToast(): [ReactNode, Notify] {
 
 /** Reads something from the engine when the screen shows, and again on
  *  `reload`. Optional `initial` + `ready` avoid redundant IPC calls when a
- *  parent already fetched a snapshot. */
+ *  parent already fetched a snapshot; `revalidate` still displays `initial`
+ *  immediately while refreshing in the background. */
 export function useEngine<T>(
   read: (bridge: Bridge) => Promise<T>,
-  options?: { initial?: T | null; ready?: boolean; onUpdate?: (value: T) => void },
+  options?: { initial?: T | null; ready?: boolean; revalidate?: boolean; onUpdate?: (value: T) => void },
 ): [T | null, () => Promise<void>] {
   const ready = options?.ready ?? true;
   const initial = options?.initial;
+  const revalidate = options?.revalidate ?? false;
   const notify = useNotify();
   const [value, setValue] = useState<T | null>(initial ?? null);
   const reader = useRef(read);
@@ -66,10 +68,10 @@ export function useEngine<T>(
   useEffect(() => {
     if (!ready || fetched.current) return;
     fetched.current = true;
-    if (initial === undefined || initial === null) {
+    if (initial === undefined || initial === null || revalidate) {
       void reload();
     }
-  }, [ready, initial, reload]);
+  }, [ready, initial, revalidate, reload]);
 
   return [value, reload];
 }

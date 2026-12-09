@@ -2,7 +2,7 @@
 // always on; long-term memory (Holographic), the digest that keeps it fresh,
 // and background mode are the user's choice, each set up with the exact
 // commands shown first. The engine runs them, and writes them to the audit log.
-import { memo, useState } from "react";
+import { memo, useCallback, useState } from "react";
 import { bridge, type BackgroundState, type BackgroundStatus, type MemoryState } from "./api";
 import { BackgroundSettings } from "./Background";
 import { Commands, Dialog, Row, SwitchRow, useAction, useEngine } from "./ui";
@@ -22,15 +22,24 @@ export const MemorySettings = memo(function MemorySettings(props: {
   initialMemory?: MemoryState | null;
   initialBackground?: BackgroundStatus | null;
   ready?: boolean;
+  revalidateMemory?: boolean;
+  revalidateBackground?: boolean;
   onUpdateMemory?: (value: MemoryState) => void;
   onUpdateBackground?: (value: BackgroundStatus) => void;
+  onMutateMemory?: () => void;
+  onMutateBackground?: () => void;
 }) {
+  const { onMutateMemory } = props;
   const [state, reload] = useEngine((b) => b.memory.state(), {
     initial: props.initialMemory,
-    ready: props.ready,
+    revalidate: props.revalidateMemory,
     onUpdate: props.onUpdateMemory,
   });
-  const { run, busy } = useAction(reload);
+  const after = useCallback(async () => {
+    await reload();
+    onMutateMemory?.();
+  }, [reload, onMutateMemory]);
+  const { run, busy } = useAction(after);
   const [asking, setAsking] = useState<Asking | null>(null);
   if (!bridge) return null;
   const provider = state?.providers.find((p) => p.id === state.provider);
@@ -78,7 +87,9 @@ export const MemorySettings = memo(function MemorySettings(props: {
         onChange={props.onBackground}
         initial={props.initialBackground}
         ready={props.ready}
+        revalidate={props.revalidateBackground}
         onUpdate={props.onUpdateBackground}
+        onMutate={props.onMutateBackground}
       />
 
       {state && state.sessions.length > 0 && <section>

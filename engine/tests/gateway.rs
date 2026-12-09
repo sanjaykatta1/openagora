@@ -470,14 +470,21 @@ fn desktop_capabilities_and_daemon_first_rpcs() {
     let logs = desktop.request("app/logs", json!({"id": "notes", "lines": 20}));
     assert_eq!(logs["result"]["ok"], true, "{logs}");
 
-    // Settings snapshot bundles Sunday, broker, coding agents, memory, background and audit.
+    // Fast settings snapshot bundles broker, background and audit without slow CLI spawns;
+    // slower external-CLI endpoints (sunday/status, agents/list) are queried directly.
     let snapshot = desktop.request("settings/snapshot", json!({}));
     let snap = &snapshot["result"];
-    assert!(snap["sunday"]["id"] == "hermes", "{snap}");
     assert!(snap["broker"]["never"]["built_in"].is_array(), "{snap}");
-    assert!(snap["codingAgents"]["agents"].is_array(), "{snap}");
     assert!(snap["background"]["keep_days"].as_u64().is_some(), "{snap}");
     assert!(snap["audit"].is_array(), "{snap}");
+    assert!(snap.get("codingAgents").is_none(), "{snap}");
+    assert!(snap.get("memory").is_none(), "{snap}");
+
+    let sunday = desktop.request("sunday/status", json!({}));
+    assert_eq!(sunday["result"]["id"], "hermes", "{sunday}");
+
+    let agents = desktop.request("agents/list", json!({}));
+    assert!(agents["result"]["agents"].is_array(), "{agents}");
 
     // Never-list and background RPCs persist and emit push events.
     let added = desktop.request(

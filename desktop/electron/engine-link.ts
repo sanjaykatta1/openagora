@@ -149,9 +149,16 @@ export class EngineLink {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        const idx = this.capWaiters.indexOf(done);
+        if (idx >= 0) this.capWaiters.splice(idx, 1);
         resolve();
       };
-      const timer = setTimeout(done, timeoutMs);
+      const timer = setTimeout(() => {
+        // Older daemons omit daemon/capabilities; mark resolved after one wait
+        // so subsequent RPCs don't each pay the full timeout penalty.
+        this.capResolved = true;
+        done();
+      }, timeoutMs);
       timer.unref?.();
       this.capWaiters.push(done);
     });

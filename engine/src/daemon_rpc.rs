@@ -4,7 +4,7 @@
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::path::Path;
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -85,7 +85,9 @@ fn from_result(res: Result<String>) -> Value {
 }
 
 fn require_id<'a>(params: &'a Value, key: &str) -> Result<&'a str, String> {
-    let id = params[key].as_str().ok_or_else(|| format!("missing {key}"))?;
+    let id = params[key]
+        .as_str()
+        .ok_or_else(|| format!("missing {key}"))?;
     if !valid_id(id) {
         return Err(format!("invalid {key} {id:?}"));
     }
@@ -93,7 +95,9 @@ fn require_id<'a>(params: &'a Value, key: &str) -> Result<&'a str, String> {
 }
 
 fn require_nonempty_arg<'a>(params: &'a Value, key: &str) -> Result<&'a str, String> {
-    let val = params[key].as_str().ok_or_else(|| format!("missing {key}"))?;
+    let val = params[key]
+        .as_str()
+        .ok_or_else(|| format!("missing {key}"))?;
     if val.is_empty() || val.contains('\0') {
         return Err(format!("invalid {key}"));
     }
@@ -278,8 +282,8 @@ impl Gateway {
             .agent()
             .ok_or_else(|| "this catalog has no personal agent".to_string())?;
         let engine = self.engine()?;
-        let res = sunday::disconnect(&engine, m)
-            .map(|()| "Sunday no longer uses OpenAgora.".to_string());
+        let res =
+            sunday::disconnect(&engine, m).map(|()| "Sunday no longer uses OpenAgora.".to_string());
         if res.is_ok() {
             self.push_desktop("sunday/changed", json!({ "id": m.id }));
         }
@@ -287,44 +291,30 @@ impl Gateway {
     }
 
     fn rpc_settings_snapshot(&self) -> Result<Value, String> {
-        let catalog = self.catalog().map_err(|e| format!("{e:#}"))?;
-        let agent = catalog.agent();
         let paths = &self.paths;
-        let (sunday_res, broker_res, agents_res, memory_res, background_res, audit_res) =
-            std::thread::scope(|scope| {
-                let h_sunday = scope.spawn(|| -> Option<Value> {
-                    let m = agent?;
-                    let engine = Engine::with_paths(paths.clone()).ok()?;
-                    sunday::status_json(&engine, m).ok()
-                });
-                let h_broker = scope.spawn(|| broker_state_json(paths));
-                let h_agents = scope.spawn(|| coding_agents_json(paths));
-                let h_memory = scope.spawn(|| -> Option<memory::Status> {
-                    let m = agent?;
-                    let engine = Engine::with_paths(paths.clone()).ok()?;
-                    memory::status(&engine, m).ok()
-                });
-                let h_background = scope.spawn(|| {
-                    let settings = history::settings(paths);
-                    history::prune(paths, state::now(), settings.keep_days)?;
-                    history::status(paths)
-                });
-                let h_audit = scope.spawn(|| audit::read(paths, 1000));
-                (
-                    h_sunday.join().ok().flatten(),
-                    h_broker.join().unwrap_or_else(|_| Err(anyhow::anyhow!("broker status failed"))),
-                    h_agents.join().unwrap_or_else(|_| Err(anyhow::anyhow!("agents status failed"))),
-                    h_memory.join().ok().flatten(),
-                    h_background.join().unwrap_or_else(|_| Err(anyhow::anyhow!("background status failed"))),
-                    h_audit.join().unwrap_or_else(|_| Err(anyhow::anyhow!("audit read failed"))),
-                )
+        let (broker_res, background_res, audit_res) = std::thread::scope(|scope| {
+            let h_broker = scope.spawn(|| broker_state_json(paths));
+            let h_background = scope.spawn(|| {
+                let settings = history::settings(paths);
+                history::prune(paths, state::now(), settings.keep_days)?;
+                history::status(paths)
             });
+            let h_audit = scope.spawn(|| audit::read(paths, 1000));
+            (
+                h_broker
+                    .join()
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("broker status failed"))),
+                h_background
+                    .join()
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("background status failed"))),
+                h_audit
+                    .join()
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("audit read failed"))),
+            )
+        });
 
         Ok(json!({
-            "sunday": sunday_res,
             "broker": broker_res.map_err(|e| format!("{e:#}"))?,
-            "codingAgents": agents_res.map_err(|e| format!("{e:#}"))?,
-            "memory": memory_res,
             "background": background_res.map_err(|e| format!("{e:#}"))?,
             "audit": audit_res.map_err(|e| format!("{e:#}"))?,
         }))
@@ -368,9 +358,12 @@ impl Gateway {
         let on_line = |line: &str| {
             self.push_desktop("app/progress", json!({ "id": &app_id, "line": line }));
         };
-        let res = engine
-            .install_with_progress(m, Some(&on_line))
-            .map(|_| format!("Installed {}. Start it with: openagora start {}", m.name, m.id));
+        let res = engine.install_with_progress(m, Some(&on_line)).map(|_| {
+            format!(
+                "Installed {}. Start it with: openagora start {}",
+                m.name, m.id
+            )
+        });
         if res.is_ok() {
             self.push_app_changed(&m.id, m.role == Role::Agent);
         }
@@ -386,7 +379,10 @@ impl Gateway {
             .map(|l| &l.manifest)
             .ok_or_else(|| format!("unknown app {id:?}"))?;
         if m.update.is_none() {
-            return Ok(engine_err(anyhow::anyhow!("{} has no update command", m.name)));
+            return Ok(engine_err(anyhow::anyhow!(
+                "{} has no update command",
+                m.name
+            )));
         }
         let _busy = match self.acquire_busy(&m.id, &m.name) {
             Ok(g) => g,
@@ -514,7 +510,10 @@ impl Gateway {
 
     fn rpc_app_logs(&self, params: &Value) -> Result<Value, String> {
         let id = require_id(params, "id")?;
-        let lines = params["lines"].as_u64().unwrap_or(200) as usize;
+        let lines = params["lines"]
+            .as_u64()
+            .map(|n| n.clamp(1, 5000) as usize)
+            .unwrap_or(200);
         Ok(from_result(apps::tail(&self.paths.log_file(id), lines)))
     }
 
@@ -579,7 +578,10 @@ impl Gateway {
         };
         let found = agents::find(d);
         if agents::remove_args(&found).is_none() {
-            return Ok(engine_err(anyhow::anyhow!("{}", agents::remove_by_hand(&found))));
+            return Ok(engine_err(anyhow::anyhow!(
+                "{}",
+                agents::remove_by_hand(&found)
+            )));
         }
         let res = (|| -> Result<String> {
             let mut entry = audit::Entry::new("user", "agent_remove", id);
@@ -621,7 +623,11 @@ impl Gateway {
                 "disconnect",
                 app,
                 None,
-                if removed { "forgotten" } else { "not connected" },
+                if removed {
+                    "forgotten"
+                } else {
+                    "not connected"
+                },
             );
             Ok(if removed {
                 format!(
@@ -660,7 +666,13 @@ impl Gateway {
                 Ok(()) => "ok".into(),
                 Err(e) => format!("failed: {e:#}"),
             };
-            record_user_audit(self, "memory_provider", provider, Some("confirmed"), outcome);
+            record_user_audit(
+                self,
+                "memory_provider",
+                provider,
+                Some("confirmed"),
+                outcome,
+            );
             done?;
             Ok(format!(
                 "Sunday now remembers with {provider}. Start a new Sunday session to pick it up."
@@ -844,7 +856,9 @@ impl Gateway {
         }
         let now = state::now();
         let until = match minutes {
-            Some(m) => now.saturating_add(m.saturating_mul(60)).min(history::UNTIL_RESUMED),
+            Some(m) => now
+                .saturating_add(m.saturating_mul(60))
+                .min(history::UNTIL_RESUMED),
             None => history::UNTIL_RESUMED,
         };
         let res = history::update(&self.paths, |s| s.paused_until = Some(until)).map(|settings| {
@@ -934,13 +948,17 @@ impl Gateway {
     }
 }
 
+const GATEWAY_POLL_INTERVAL: Duration = Duration::from_secs(10);
+
 /// Lightweight fingerprint of daemon-visible disk and process state so
 /// capability-aware desktops receive push notifications without CLI polling.
-#[derive(Default, PartialEq, Eq)]
 pub(crate) struct StateSnapshot {
     catalog: u64,
     sunday: u64,
+    sunday_gateway: u64,
     background: u64,
+    agent_port: Option<u16>,
+    last_gateway_poll: Option<Instant>,
 }
 
 fn hash_meta(h: &mut std::collections::hash_map::DefaultHasher, path: &Path) {
@@ -972,11 +990,12 @@ fn dir_stamp(dir: &Path) -> u64 {
     h.finish()
 }
 
-fn run_liveness_stamp(run_dir: &Path, agent_id: Option<&str>) -> (u64, Option<u16>) {
+fn run_liveness_stamp(run_dir: &Path, agent_id: Option<&str>) -> (u64, bool, Option<u16>) {
     let mut h = std::collections::hash_map::DefaultHasher::new();
+    let mut agent_alive = false;
     let mut agent_port = None;
     let Ok(entries) = fs::read_dir(run_dir) else {
-        return (0, None);
+        return (0, false, None);
     };
     let mut names: Vec<_> = entries.flatten().collect();
     names.sort_by_key(|e| e.file_name());
@@ -991,12 +1010,15 @@ fn run_liveness_stamp(run_dir: &Path, agent_id: Option<&str>) -> (u64, Option<u1
             let alive = process::alive(running.pid);
             running.pid.hash(&mut h);
             alive.hash(&mut h);
-            if alive && agent_id.is_some_and(|id| path.file_stem().and_then(|s| s.to_str()) == Some(id)) {
+            if alive
+                && agent_id.is_some_and(|id| path.file_stem().and_then(|s| s.to_str()) == Some(id))
+            {
+                agent_alive = true;
                 agent_port = running.port;
             }
         }
     }
-    (h.finish(), agent_port)
+    (h.finish(), agent_alive, agent_port)
 }
 
 pub(crate) fn poll_state_changes(gateway: &Gateway, prev: &mut Option<StateSnapshot>) {
@@ -1009,52 +1031,82 @@ pub(crate) fn poll_state_changes(gateway: &Gateway, prev: &mut Option<StateSnaps
     let agent_manifest = catalog_doc.as_ref().and_then(|c| c.agent());
     let agent_id = agent_manifest.map(|m| m.id.as_str());
 
-    let installed_stamp = dir_stamp(&paths.root.join("installed"));
-    let (run_stamp, agent_port) = run_liveness_stamp(&paths.root.join("run"), agent_id);
+    let state_stamp = dir_stamp(&paths.root.join("state"));
+    let (run_stamp, agent_alive, agent_port) =
+        run_liveness_stamp(&paths.root.join("run"), agent_id);
 
     let mut catalog_hasher = std::collections::hash_map::DefaultHasher::new();
-    installed_stamp.hash(&mut catalog_hasher);
+    state_stamp.hash(&mut catalog_hasher);
     run_stamp.hash(&mut catalog_hasher);
     let catalog = catalog_hasher.finish();
 
     let mut sunday_hasher = std::collections::hash_map::DefaultHasher::new();
+    let mut sunday_gateway = 0u64;
+    let mut last_gateway_poll = None;
     if let Some(m) = agent_manifest {
+        agent_alive.hash(&mut sunday_hasher);
+        agent_port.hash(&mut sunday_hasher);
         hash_meta(&mut sunday_hasher, &paths.state_file(&m.id));
         hash_meta(&mut sunday_hasher, &paths.run_file(&m.id));
         hash_meta(&mut sunday_hasher, &paths.agent_profile_file(&m.id));
-        if let Ok(Some(saved)) = state::read::<state::AgentProfile>(&paths.agent_profile_file(&m.id))
+        if let Ok(Some(saved)) =
+            state::read::<state::AgentProfile>(&paths.agent_profile_file(&m.id))
         {
             hash_meta(&mut sunday_hasher, &Path::new(&saved.dir).join("SOUL.md"));
-            hash_meta(&mut sunday_hasher, &Path::new(&saved.dir).join("config.yaml"));
+            hash_meta(
+                &mut sunday_hasher,
+                &Path::new(&saved.dir).join("config.yaml"),
+            );
         }
         if let Some(port) = agent_port {
-            let profile = m.profile.as_deref().unwrap_or("default");
-            if let Some(status) =
-                crate::http::get_json(port, &format!("/api/status?profile={profile}"))
-            {
-                status["gateway_running"].as_bool().hash(&mut sunday_hasher);
-                status["gateway_state"].as_str().hash(&mut sunday_hasher);
-                status["gateway_platforms"].to_string().hash(&mut sunday_hasher);
+            let should_poll = prev.as_ref().is_none_or(|p| {
+                p.agent_port != Some(port)
+                    || p.last_gateway_poll
+                        .is_none_or(|t| t.elapsed() >= GATEWAY_POLL_INTERVAL)
+            });
+            if should_poll {
+                let mut gw_hasher = std::collections::hash_map::DefaultHasher::new();
+                let profile = m.profile.as_deref().unwrap_or("default");
+                if let Some(status) =
+                    crate::http::get_json(port, &format!("/api/status?profile={profile}"))
+                {
+                    true.hash(&mut gw_hasher);
+                    status["gateway_running"].as_bool().hash(&mut gw_hasher);
+                    status["gateway_state"].as_str().hash(&mut gw_hasher);
+                    status["gateway_platforms"].to_string().hash(&mut gw_hasher);
+                } else {
+                    false.hash(&mut gw_hasher);
+                }
+                sunday_gateway = gw_hasher.finish();
+                last_gateway_poll = Some(Instant::now());
+            } else if let Some(p) = prev.as_ref() {
+                sunday_gateway = p.sunday_gateway;
+                last_gateway_poll = p.last_gateway_poll;
             }
         }
     }
     let sunday = sunday_hasher.finish();
 
     let mut bg_hasher = std::collections::hash_map::DefaultHasher::new();
-    hash_meta(&mut bg_hasher, &paths.root.join("history").join("settings.toml"));
-    hash_meta(&mut bg_hasher, &paths.root.join("history").join("history.db"));
+    let history_dir = paths.root.join("history");
+    hash_meta(&mut bg_hasher, &history_dir.join("settings.toml"));
+    hash_meta(&mut bg_hasher, &history_dir.join("history.db"));
+    hash_meta(&mut bg_hasher, &history_dir.join("history.db-wal"));
     let background = bg_hasher.finish();
 
     let next = StateSnapshot {
         catalog,
         sunday,
+        sunday_gateway,
         background,
+        agent_port,
+        last_gateway_poll,
     };
     if let Some(old) = prev {
         if old.catalog != next.catalog {
             gateway.push_desktop("catalog/changed", json!({}));
         }
-        if old.sunday != next.sunday {
+        if old.sunday != next.sunday || old.sunday_gateway != next.sunday_gateway {
             gateway.push_desktop("sunday/changed", json!({}));
         }
         if old.background != next.background {

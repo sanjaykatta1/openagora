@@ -4,11 +4,12 @@
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
 const MAX_IDLE_STREAMS: usize = 4;
+const IDLE_TTL: Duration = Duration::from_secs(4);
 
 #[derive(Debug)]
 pub struct Response {
@@ -30,11 +31,17 @@ impl Response {
     }
 }
 
+#[derive(Debug)]
+struct PooledStream {
+    reader: BufReader<TcpStream>,
+    last_used: Instant,
+}
+
 /// Pooled HTTP/1.1 keep-alive connections to a single port on `127.0.0.1`.
 #[derive(Debug)]
 pub struct KeepAlive {
     port: u16,
-    idle: Mutex<Vec<BufReader<TcpStream>>>,
+    idle: Mutex<Vec<PooledStream>>,
 }
 
 impl KeepAlive {
@@ -54,24 +61,32 @@ impl KeepAlive {
         timeout: Duration,
     ) -> Result<Response> {
         let payload = build_request(method, self.port, path, "keep-alive", headers, body);
-        let pooled = self.idle.lock().unwrap().pop();
-        if let Some(mut reader) = pooled {
-            match send_on_stream(&mut reader, method, &payload, timeout, true) {
+        let idempotent = method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("HEAD");
+        while let Some(pooled) = self.pop_fresh_stream() {
+            let mut reader = pooled.reader;
+            if !stream_healthy(&reader) {
+                continue;
+            }
+            match send_on_stream(&mut reader, method, &payload, timeout, idempotent) {
                 Ok((response, keep)) => {
                     if keep {
                         self.return_stream(reader);
                     }
                     return Ok(response);
                 }
-                Err(AttemptError::Stale) => {}
+                Err(AttemptError::StaleBeforeSend | AttemptError::Stale) if idempotent => continue,
+                Err(AttemptError::StaleBeforeSend | AttemptError::Stale) => {
+                    bail!("incomplete HTTP response")
+                }
                 Err(AttemptError::Failed(err)) => return Err(err),
             }
         }
         let mut reader = BufReader::new(connect_stream(self.port, timeout)?);
-        let (response, keep) = match send_on_stream(&mut reader, method, &payload, timeout, false)
-        {
+        let (response, keep) = match send_on_stream(&mut reader, method, &payload, timeout, false) {
             Ok(ok) => ok,
-            Err(AttemptError::Stale) => bail!("incomplete HTTP response"),
+            Err(AttemptError::Stale | AttemptError::StaleBeforeSend) => {
+                bail!("incomplete HTTP response")
+            }
             Err(AttemptError::Failed(err)) => return Err(err),
         };
         if keep {
@@ -80,12 +95,40 @@ impl KeepAlive {
         Ok(response)
     }
 
+    fn pop_fresh_stream(&self) -> Option<PooledStream> {
+        let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        idle.retain(|entry| now.saturating_duration_since(entry.last_used) < IDLE_TTL);
+        idle.pop()
+    }
+
     fn return_stream(&self, reader: BufReader<TcpStream>) {
-        let mut idle = self.idle.lock().unwrap();
+        let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        idle.retain(|entry| now.saturating_duration_since(entry.last_used) < IDLE_TTL);
         if idle.len() < MAX_IDLE_STREAMS {
-            idle.push(reader);
+            idle.push(PooledStream {
+                reader,
+                last_used: now,
+            });
         }
     }
+}
+
+/// Checks via a non-blocking peek that an idle keep-alive socket hasn't already
+/// received EOF (`FIN`) or extra bytes before we write a non-idempotent request.
+fn stream_healthy(reader: &BufReader<TcpStream>) -> bool {
+    if !reader.buffer().is_empty() {
+        return false;
+    }
+    let stream = reader.get_ref();
+    if stream.set_nonblocking(true).is_err() {
+        return false;
+    }
+    let mut probe = [0u8; 1];
+    let ok = matches!(stream.peek(&mut probe), Err(ref e) if e.kind() == ErrorKind::WouldBlock);
+    let _ = stream.set_nonblocking(false);
+    ok
 }
 
 fn connect_stream(port: u16, timeout: Duration) -> Result<TcpStream> {
@@ -120,6 +163,7 @@ fn build_request(
 }
 
 enum AttemptError {
+    StaleBeforeSend,
     Stale,
     Failed(anyhow::Error),
 }
@@ -138,7 +182,7 @@ fn send_on_stream(
             .and_then(|_| stream.set_write_timeout(Some(timeout)))
         {
             return Err(if reused {
-                AttemptError::Stale
+                AttemptError::StaleBeforeSend
             } else {
                 AttemptError::Failed(err.into())
             });
@@ -146,7 +190,7 @@ fn send_on_stream(
     }
     if let Err(err) = reader.get_mut().write_all(payload) {
         return Err(if reused {
-            AttemptError::Stale
+            AttemptError::StaleBeforeSend
         } else {
             AttemptError::Failed(err.into())
         });
@@ -303,7 +347,9 @@ pub fn request(
     let payload = build_request(method, port, path, "close", headers, body);
     match send_on_stream(&mut reader, method, &payload, timeout, false) {
         Ok((response, _)) => Ok(response),
-        Err(AttemptError::Stale) => bail!("incomplete HTTP response"),
+        Err(AttemptError::StaleBeforeSend | AttemptError::Stale) => {
+            bail!("incomplete HTTP response")
+        }
         Err(AttemptError::Failed(err)) => Err(err),
     }
 }
@@ -388,8 +434,8 @@ fn dechunk(mut data: &[u8]) -> Result<Vec<u8>> {
 mod tests {
     use super::*;
     use std::net::TcpListener;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn parses_plain_and_chunked_responses() {
@@ -410,8 +456,9 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let connections = Arc::new(AtomicUsize::new(0));
         let connections_bg = Arc::clone(&connections);
+        let (dropped_tx, dropped_rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            // Connection 1 handles two requests, then drops before a third.
+            // Connection 1 handles two requests, then cleanly closes while idle.
             let (mut s1, _) = listener.accept().unwrap();
             connections_bg.fetch_add(1, Ordering::SeqCst);
             let mut buf = [0u8; 4096];
@@ -426,13 +473,16 @@ mod tests {
                 s1.write_all(resp.as_bytes()).unwrap();
             }
             drop(s1);
+            let _ = dropped_tx.send(());
 
-            // Connection 2 handles third request after client detects EOF on conn 1.
+            // Connection 2 handles third request after pre-flight peek detects FIN.
             let (mut s2, _) = listener.accept().unwrap();
             connections_bg.fetch_add(1, Ordering::SeqCst);
             let _ = s2.read(&mut buf).unwrap();
-            s2.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nthree\r\n0\r\n\r\n")
-                .unwrap();
+            s2.write_all(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nthree\r\n0\r\n\r\n",
+            )
+            .unwrap();
         });
 
         let client = KeepAlive::new(port);
@@ -442,12 +492,100 @@ mod tests {
         let r2 = client
             .request("POST", "/mcp", &[], Some(b"b"), Duration::from_secs(2))
             .unwrap();
+        dropped_rx.recv().unwrap();
+        // Wait until the loopback FIN arrives in the socket buffer so pre-write
+        // peek catches the idle close before sending a non-idempotent POST.
+        let mut waited = false;
+        for _ in 0..50 {
+            if let Ok(idle) = client.idle.lock() {
+                if let Some(pooled) = idle.last() {
+                    if !stream_healthy(&pooled.reader) {
+                        waited = true;
+                        break;
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(waited, "expected FIN on idle loopback socket");
         let r3 = client
             .request("POST", "/mcp", &[], Some(b"c"), Duration::from_secs(2))
             .unwrap();
         assert_eq!(r1.body, b"one");
         assert_eq!(r2.body, b"two");
         assert_eq!(r3.body, b"three");
+        assert_eq!(connections.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn keep_alive_retries_get_on_eof_but_not_post_after_write() {
+        // Non-idempotent POST must not retry if the server received the request and dropped.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let post_attempts = Arc::new(AtomicUsize::new(0));
+        let post_attempts_bg = Arc::clone(&post_attempts);
+        std::thread::spawn(move || {
+            let (mut s1, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = s1.read(&mut buf).unwrap();
+            s1.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .unwrap();
+            if s1.read(&mut buf).unwrap_or(0) > 0 {
+                post_attempts_bg.fetch_add(1, Ordering::SeqCst);
+            }
+            drop(s1);
+        });
+        let post_client = KeepAlive::new(port);
+        assert_eq!(
+            post_client
+                .request("POST", "/warm", &[], Some(b"1"), Duration::from_secs(2))
+                .unwrap()
+                .status,
+            200
+        );
+        assert!(
+            post_client
+                .request("POST", "/mutate", &[], Some(b"2"), Duration::from_secs(2))
+                .is_err()
+        );
+        assert_eq!(post_attempts.load(Ordering::SeqCst), 1);
+
+        // Idempotent GET retries cleanly when a kept-alive connection drops mid-flight.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let connections_bg = Arc::clone(&connections);
+        std::thread::spawn(move || {
+            let (mut s1, _) = listener.accept().unwrap();
+            connections_bg.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0u8; 4096];
+            let _ = s1.read(&mut buf).unwrap();
+            s1.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n11")
+                .unwrap();
+            let _ = s1.read(&mut buf);
+            drop(s1);
+
+            let (mut s2, _) = listener.accept().unwrap();
+            connections_bg.fetch_add(1, Ordering::SeqCst);
+            let _ = s2.read(&mut buf).unwrap();
+            s2.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n22")
+                .unwrap();
+        });
+        let get_client = KeepAlive::new(port);
+        assert_eq!(
+            get_client
+                .request("GET", "/one", &[], None, Duration::from_secs(2))
+                .unwrap()
+                .body,
+            b"11"
+        );
+        assert_eq!(
+            get_client
+                .request("GET", "/two", &[], None, Duration::from_secs(2))
+                .unwrap()
+                .body,
+            b"22"
+        );
         assert_eq!(connections.load(Ordering::SeqCst), 2);
     }
 }

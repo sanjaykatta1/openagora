@@ -580,6 +580,7 @@ function startEngineLink(): EngineLink {
     },
     hello: windowReport,
     connected: (connected) => {
+      invalidateCatalog();
       sendToWindows("engine-connected", connected);
       if (!connected) sendToWindows("daemon-capabilities", false);
       // Without the engine nothing is captured; it says so again when it's back.

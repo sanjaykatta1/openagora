@@ -304,12 +304,18 @@ fn reply_in(response: &http::Response, id: u64) -> Result<Value> {
     bail!("T3 Code's reply had no answer to the request")
 }
 
+#[derive(Default, Clone)]
+struct SessionState {
+    initialized: bool,
+    id: Option<String>,
+}
+
 /// An MCP session with T3 Code over Streamable HTTP.
 pub struct Client {
     token: String,
     http: http::KeepAlive,
     init_lock: Mutex<()>,
-    session: Mutex<Option<String>>,
+    session: Mutex<SessionState>,
     next_id: AtomicU64,
 }
 
@@ -319,22 +325,26 @@ impl Client {
             token: token.to_string(),
             http: http::KeepAlive::new(port),
             init_lock: Mutex::new(()),
-            session: Mutex::new(None),
+            session: Mutex::new(SessionState::default()),
             next_id: AtomicU64::new(1),
         }
     }
 
-    fn post(&self, message: &Value, timeout: Duration) -> Result<http::Response, CallError> {
+    fn post_with_session(
+        &self,
+        message: &Value,
+        timeout: Duration,
+        session: Option<&str>,
+    ) -> Result<http::Response, CallError> {
         let auth = format!("Bearer {}", self.token);
-        let session = self.session.lock().unwrap().clone();
         let mut headers = vec![
             ("Content-Type", "application/json"),
             ("Accept", "application/json, text/event-stream"),
             ("Authorization", auth.as_str()),
             ("MCP-Protocol-Version", PROTOCOL),
         ];
-        if let Some(session) = &session {
-            headers.push(("Mcp-Session-Id", session.as_str()));
+        if let Some(session) = session {
+            headers.push(("Mcp-Session-Id", session));
         }
         // No Origin header: T3 refuses requests that carry one.
         let body = message.to_string();
@@ -348,9 +358,14 @@ impl Client {
         Ok(response)
     }
 
+    fn post(&self, message: &Value, timeout: Duration) -> Result<http::Response, CallError> {
+        let session = self.session.lock().unwrap().id.clone();
+        self.post_with_session(message, timeout, session.as_deref())
+    }
+
     fn initialize(&self) -> Result<(), CallError> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
-        let response = self.post(
+        let response = self.post_with_session(
             &json!({
                 "jsonrpc": "2.0", "id": id, "method": "initialize",
                 "params": {
@@ -360,6 +375,7 @@ impl Client {
                 },
             }),
             Duration::from_secs(20),
+            None,
         )?;
         if response.status != 200 {
             return Err(anyhow!(
@@ -370,11 +386,22 @@ impl Client {
         }
         let session = response.header("Mcp-Session-Id").map(str::to_string);
         reply_in(&response, id)?;
-        *self.session.lock().unwrap() = session;
-        let _ = self.post(
+        let ack = self.post_with_session(
             &json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
             Duration::from_secs(10),
+            session.as_deref(),
         )?;
+        if ack.status >= 300 {
+            return Err(anyhow!(
+                "T3 Code rejected MCP session initialization (HTTP {})",
+                ack.status
+            )
+            .into());
+        }
+        *self.session.lock().unwrap() = SessionState {
+            initialized: true,
+            id: session,
+        };
         Ok(())
     }
 
@@ -382,11 +409,11 @@ impl Client {
         let _guard = self.init_lock.lock().unwrap();
         let mut session = self.session.lock().unwrap();
         if let Some(stale) = stale_session {
-            if session.as_deref() == Some(stale) {
-                *session = None;
+            if session.id.as_deref() == Some(stale) {
+                *session = SessionState::default();
             }
         }
-        if session.is_some() {
+        if session.initialized {
             return Ok(());
         }
         drop(session);
@@ -398,13 +425,16 @@ impl Client {
     fn request(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, CallError> {
         self.ensure_initialized(None)?;
         for attempt in 0..2 {
-            let sent_session = self.session.lock().unwrap().clone();
+            let sent_session = self.session.lock().unwrap().id.clone();
             let id = self.next_id.fetch_add(1, Ordering::SeqCst);
             let response = self.post(
                 &json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}),
                 timeout,
             )?;
             if response.status == 404 && attempt == 0 {
+                if sent_session.is_none() {
+                    self.session.lock().unwrap().initialized = false;
+                }
                 self.ensure_initialized(sent_session.as_deref())?;
                 continue;
             }

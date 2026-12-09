@@ -99,7 +99,7 @@ export function Panel() {
     void bridge.panel.state().then((s) => s && setState(s));
     const offState = bridge.panel.onState((s) => {
       setState(s);
-      if (s.phase === "looking" && !daemonPushRef.current) void refresh();
+      if (s.phase === "pressed" && !s.item && !daemonPushRef.current) void refresh();
     });
     const offAsk = bridge.onConfirm((request) => setAsks((a) => [...a, request]));
     const offDone = bridge.onConfirmDone((id) => setAsks((a) => a.filter((r) => r.id !== id)));

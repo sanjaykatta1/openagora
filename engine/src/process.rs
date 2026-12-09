@@ -181,23 +181,26 @@ fn zombie(pid: u32) -> bool {
     let Ok(raw) = libc::pid_t::try_from(pid) else {
         return false;
     };
-    const KINFO_PROC_SIZE: usize = 648;
-    const KP_PROC_P_STAT_OFFSET: usize = 36;
-    let mut mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, raw];
-    let mut buf = [0u8; KINFO_PROC_SIZE];
-    let mut len = buf.len();
-    // SAFETY: `mib` is 4 c_ints; `buf` is a stack buffer of `len` bytes matching 64-bit macOS `struct kinfo_proc`.
-    let rc = unsafe {
-        libc::sysctl(
-            mib.as_mut_ptr(),
-            mib.len() as libc::c_uint,
-            buf.as_mut_ptr().cast::<libc::c_void>(),
-            &raw mut len,
-            std::ptr::null_mut(),
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: `info` points to valid writable stack memory of `size` bytes.
+    let ret = unsafe {
+        libc::proc_pidinfo(
+            raw,
+            libc::PROC_PIDTBSDINFO,
             0,
+            (&raw mut info).cast::<libc::c_void>(),
+            size,
         )
     };
-    rc == 0 && len >= KINFO_PROC_SIZE && buf[KP_PROC_P_STAT_OFFSET] == libc::SZOMB as u8
+    if ret == size {
+        return info.pbi_status == libc::SZOMB as u32;
+    }
+    // On macOS XNU, `kill(pid, 0)` succeeds on zombie processes while
+    // `proc_pidinfo` returns 0 with `ESRCH` (`EPERM` indicates a live
+    // process owned by another user).
+    let err = std::io::Error::last_os_error().raw_os_error();
+    matches!(err, Some(libc::ESRCH | libc::ENOENT))
 }
 
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]

@@ -232,45 +232,53 @@ fn open_fresh(paths: &Paths) -> Result<(DbIdentity, Connection)> {
     Ok((identity, db))
 }
 
-fn with_db<T>(paths: &Paths, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+fn acquire_db(paths: &Paths) -> Result<Arc<Mutex<Connection>>> {
     let path = database(paths);
-    let conn = {
-        let current = db_identity(&path);
-        let cached = {
-            let mut list = HISTORY_DBS.lock().unwrap();
-            list.iter().position(|e| e.path == path).and_then(|idx| {
-                if current.as_ref() == Some(&list[idx].identity) {
-                    let entry = list.remove(idx);
-                    let conn = Arc::clone(&entry.conn);
-                    list.push(entry);
-                    Some(conn)
-                } else {
-                    list.remove(idx);
-                    None
-                }
-            })
-        };
-        match cached {
-            Some(conn) => conn,
-            None => {
-                let (identity, fresh) = open_fresh(paths)?;
-                let conn = Arc::new(Mutex::new(fresh));
-                let mut list = HISTORY_DBS.lock().unwrap();
-                list.retain(|e| e.path != path);
-                if list.len() >= MAX_CACHED_DBS {
-                    list.remove(0);
-                }
-                list.push(CachedDb {
-                    path,
-                    identity,
-                    conn: Arc::clone(&conn),
-                });
-                conn
+    let current = db_identity(&path);
+    {
+        let mut list = HISTORY_DBS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(idx) = list.iter().position(|e| e.path == path) {
+            if current.as_ref() == Some(&list[idx].identity) {
+                let entry = list.remove(idx);
+                let conn = Arc::clone(&entry.conn);
+                list.push(entry);
+                return Ok(conn);
             }
+            list.remove(idx);
         }
-    };
-    let db = conn.lock().unwrap();
-    f(&db)
+    }
+    let (identity, fresh) = open_fresh(paths)?;
+    let conn = Arc::new(Mutex::new(fresh));
+    let mut list = HISTORY_DBS.lock().unwrap_or_else(|e| e.into_inner());
+    list.retain(|e| e.path != path);
+    if list.len() >= MAX_CACHED_DBS {
+        list.remove(0);
+    }
+    list.push(CachedDb {
+        path,
+        identity,
+        conn: Arc::clone(&conn),
+    });
+    Ok(conn)
+}
+
+fn with_db<T>(paths: &Paths, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+    let conn = acquire_db(paths)?;
+    match conn.lock() {
+        Ok(db) => f(&db),
+        Err(_) => {
+            // Drop any poisoned connection handle so a prior panic never leaves
+            // persistent history queries stuck failing.
+            let path = database(paths);
+            {
+                let mut list = HISTORY_DBS.lock().unwrap_or_else(|e| e.into_inner());
+                list.retain(|e| e.path != path);
+            }
+            let fresh_conn = acquire_db(paths)?;
+            let db = fresh_conn.lock().unwrap_or_else(|e| e.into_inner());
+            f(&db)
+        }
+    }
 }
 
 /// Something background mode keeps.
@@ -529,9 +537,11 @@ pub fn status(paths: &Paths) -> Result<Status> {
     };
     if database(paths).exists() {
         let (count, oldest, newest): (i64, Option<i64>, Option<i64>) = with_db(paths, |db| {
-            Ok(db.query_row("SELECT count(*), min(at), max(at) FROM captures", [], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-            })?)
+            Ok(
+                db.query_row("SELECT count(*), min(at), max(at) FROM captures", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })?,
+            )
         })?;
         status.captures = count as u64;
         status.oldest = oldest.map(|v| v as u64);
@@ -647,7 +657,7 @@ impl Gateway {
             return Ok(());
         }
         let should_prune = {
-            let background = self.background.lock().unwrap();
+            let background = self.background.lock().unwrap_or_else(|e| e.into_inner());
             match background.last_prune {
                 None => true,
                 Some((last_at, last_keep)) => {
@@ -657,7 +667,10 @@ impl Gateway {
         };
         if should_prune {
             prune(&self.paths, now, settings.keep_days)?;
-            self.background.lock().unwrap().last_prune = Some((now, settings.keep_days));
+            self.background
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .last_prune = Some((now, settings.keep_days));
         }
         if settings.paused(now) {
             return Ok(());
@@ -780,6 +793,7 @@ impl Gateway {
             format!("{id} (text only)")
         };
         self.audit(&entry);
+        self.push_desktop("background/changed", json!({}));
         Ok(())
     }
 

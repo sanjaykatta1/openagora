@@ -500,10 +500,7 @@ pub fn fill(text: &str, vars: &BTreeMap<&'static str, String>) -> String {
     })
 }
 
-fn pump_lines(
-    pipe: Option<impl std::io::Read + Send>,
-    on_line: &(dyn Fn(&str) + Send + Sync),
-) {
+fn pump_lines(pipe: Option<impl std::io::Read + Send>, on_line: &(dyn Fn(&str) + Send + Sync)) {
     let Some(pipe) = pipe else { return };
     for line in BufReader::new(pipe).lines().map_while(Result::ok) {
         on_line(&line);
@@ -770,7 +767,9 @@ pub fn tail(path: &Path, lines: usize) -> Result<String> {
             let Some(nl) = buf[..end].iter().rposition(|&b| b == b'\n') else {
                 break;
             };
-            let slice = buf[nl + 1..end].strip_suffix(b"\r").unwrap_or(&buf[nl + 1..end]);
+            let slice = buf[nl + 1..end]
+                .strip_suffix(b"\r")
+                .unwrap_or(&buf[nl + 1..end]);
             out_reversed.push(String::from_utf8_lossy(slice).into_owned());
             end = nl;
         }

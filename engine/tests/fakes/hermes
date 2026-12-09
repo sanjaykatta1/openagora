@@ -155,9 +155,13 @@ case "$1" in
         printf '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"coding_activity","arguments":{}}}\n'
         printf '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"coding_session","arguments":{"agent":"codex","id":"legacy-1111"}}}\n'
         printf '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"coding_session","arguments":{"agent":"t3code","id":"thread-1"}}}\n'
+        # Tool calls are answered in any order, and closing stdin drops any
+        # still running: stay connected until every call has its reply.
         i=0
-        while [ $i -lt 50 ]; do
-          grep -q '"id":4' "$home/.fake-mcp-replies" 2>/dev/null && break
+        while [ $i -lt 100 ]; do
+          grep -q '"id":2' "$home/.fake-mcp-replies" 2>/dev/null &&
+            grep -q '"id":3' "$home/.fake-mcp-replies" 2>/dev/null &&
+            grep -q '"id":4' "$home/.fake-mcp-replies" 2>/dev/null && break
           sleep 0.1
           i=$((i + 1))
         done

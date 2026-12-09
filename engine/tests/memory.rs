@@ -1411,11 +1411,13 @@ fn digest_enforces_always_only_session_reading_even_when_agent_omitted() {
         })),
     );
 
+    // Tool calls are answered in any order: wait for every one of them.
     let replies_path = env.sunday_dir().join(".fake-mcp-replies");
     wait_for("digest probe replies to complete", || {
-        fs::read_to_string(&replies_path)
-            .unwrap_or_default()
-            .contains("\"id\":4")
+        let replies = fs::read_to_string(&replies_path).unwrap_or_default();
+        ["\"id\":2", "\"id\":3", "\"id\":4"]
+            .iter()
+            .all(|id| replies.contains(id))
     });
 
     let replies: Vec<Value> = fs::read_to_string(&replies_path)

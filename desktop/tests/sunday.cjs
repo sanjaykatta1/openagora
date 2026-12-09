@@ -68,7 +68,12 @@ async function freshUser(dashboard) {
   assert.equal(await bar.isVisible(), true);
 
   // If the user navigates inside the dashboard <webview> back to '/', clicking
-  // Settings → Sunday → Channels again still navigates back to Channels.
+  // Settings → Sunday → Channels again still navigates back to Channels. The
+  // server sees the request before the webview commits to the page: wait for
+  // the webview itself.
+  const onChannels = () => app.evaluate(({ webContents }) => webContents.getAllWebContents()
+    .some((c) => !c.isDestroyed() && c.getType() === 'webview' && c.getURL().includes('/channels')));
+  await waitFor(onChannels, 'the dashboard webview to show Channels');
   await app.evaluate(({ webContents }, url) => {
     const view = webContents.getAllWebContents().find((c) => !c.isDestroyed() && c.getType() === 'webview' && c.getURL().includes('/channels'));
     if (!view) throw new Error('no dashboard webview on /channels');

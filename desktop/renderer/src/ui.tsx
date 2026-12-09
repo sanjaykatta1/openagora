@@ -84,7 +84,11 @@ export function Dialog(props: { title: string; label?: string; alert?: boolean; 
     if (!onCancel) return;
     const onKey = (e: KeyboardEvent) => e.key === "Escape" && onCancel();
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    const offEscape = bridge?.onDialogEscape?.(onCancel);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      offEscape?.();
+    };
   }, [onCancel]);
   return (
     <div className="modal-backdrop" onClick={props.alert ? undefined : onCancel}>

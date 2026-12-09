@@ -24,7 +24,7 @@ export function toIndicator(status: BackgroundStatus): BackgroundState {
   return { on: status.on, paused: status.on && status.paused, pausedUntil: until, keepDays: status.keep_days };
 }
 
-export function BackgroundSettings(props: { onChange: (state: BackgroundState) => void }) {
+export function BackgroundSettings(props: { state: BackgroundState | null; onChange: (state: BackgroundState) => void }) {
   const { onChange } = props;
   const [status, reload] = useEngine(async (b) => {
     const next = await b.background.status();
@@ -34,7 +34,7 @@ export function BackgroundSettings(props: { onChange: (state: BackgroundState) =
   const { run, busy } = useAction(reload);
   const [asking, setAsking] = useState<"on" | "clear" | null>(null);
   if (!bridge || !status) return null;
-  const state = toIndicator(status);
+  const state = props.state ?? toIndicator(status);
   const size = `${status.captures} captures · ${(status.bytes / (1024 * 1024)).toFixed(1)} MB`;
   return (
     <>
@@ -47,7 +47,7 @@ export function BackgroundSettings(props: { onChange: (state: BackgroundState) =
             : <button className="btn" disabled={busy} onClick={() => void run(() => bridge!.background.pause(60))}>Pause for an hour</button>}
         </Row>}
         <Row label="Keep captures for">
-          <select aria-label="Keep captures for" value={status.keep_days} disabled={busy}
+          <select aria-label="Keep captures for" value={state.keepDays} disabled={busy}
             onChange={(e) => { const keep = Number(e.target.value); void run(() => bridge!.background.keep(keep)); }}>
             {KEEP_CHOICES.map((d) => <option key={d} value={d}>{days(d)}</option>)}
           </select>
@@ -62,7 +62,7 @@ export function BackgroundSettings(props: { onChange: (state: BackgroundState) =
           <button className="btn" onClick={() => setAsking(null)}>Cancel</button>
           <button className="btn primary" autoFocus onClick={() => { setAsking(null); void run(() => bridge!.background.turn(true)); }}>Turn on</button>
         </>}>
-          <p>OpenAgora keeps a picture and the text of the apps Sunday can always see, on this computer, for {days(status.keep_days)}.</p>
+          <p>OpenAgora keeps a picture and the text of the apps Sunday can always see, on this computer, for {days(state.keepDays)}.</p>
           <p className="muted">{PROVIDER_NOTICE}</p>
         </Dialog>
       )}

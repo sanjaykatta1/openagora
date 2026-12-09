@@ -5,7 +5,8 @@
 
 mod common;
 
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
 
 use common::{Desktop, Env, McpClient};
 use serde_json::{Value, json};
@@ -432,6 +433,51 @@ fn the_engine_service_starts_once_and_stops() {
     assert_eq!(replaced["version"], env!("CARGO_PKG_VERSION"));
     assert!(env.ok(&["daemon", "stop"]).contains("Stopped"));
     assert_eq!(env.ok(&["daemon", "status", "--json"]).trim(), "null");
+}
+
+#[test]
+fn probe_and_eof_connections_leave_no_log_spam_and_hooks_reject_other_methods() {
+    let env = Env::new();
+    let _started = env.ok(&["daemon", "start", "--json"]);
+    let sock = env.socket();
+
+    // 1. Immediate EOF (before hello) and probe hello produce no error log noise.
+    drop(UnixStream::connect(&sock).unwrap());
+    let mut probe = UnixStream::connect(&sock).unwrap();
+    writeln!(probe, "{}", json!({"hello": {"role": "probe"}})).unwrap();
+    probe.flush().unwrap();
+    drop(probe);
+
+    // Sync via a desktop ping so the daemon has processed prior disconnects.
+    let mut desktop = Desktop::connect(&env);
+    desktop.request("ping", json!({}));
+
+    let log = std::fs::read_to_string(env.data.join("logs/daemon.log")).unwrap_or_default();
+    assert!(
+        !log.contains("bad hello") && !log.contains("unexpected EOF"),
+        "unexpected daemon log spam:\n{log}"
+    );
+
+    // 2. Hook connections may only call context/turn; other methods return -32601.
+    let mut hook = UnixStream::connect(&sock).unwrap();
+    writeln!(
+        hook,
+        "{}",
+        json!({"hello": {"role": "hook", "client": "sunday"}})
+    )
+    .unwrap();
+    writeln!(
+        hook,
+        "{}",
+        json!({"jsonrpc": "2.0", "id": 1, "method": "store/search", "params": {"query": "hi"}})
+    )
+    .unwrap();
+    hook.flush().unwrap();
+    let mut reply = String::new();
+    BufReader::new(hook).read_line(&mut reply).unwrap();
+    let v: Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!(v["error"]["code"], -32601, "{v}");
+    desktop.close();
 }
 
 fn check_quoted_trailing(rest: &str, raw: &str) -> Result<(), String> {

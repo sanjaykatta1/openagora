@@ -14,7 +14,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use serde_json::{Value, json};
 
 use crate::agents;
-use crate::apps::{Engine, Status};
+use crate::apps::Status;
 use crate::audit::Entry;
 use crate::broker::{self, Scope};
 use crate::capture::SUNDAY;
@@ -282,7 +282,7 @@ impl Gateway {
         let Some(d) = &m.destination else {
             return Err(format!("{} doesn't take work.", m.name));
         };
-        let engine = Engine::new().map_err(|e| format!("{e:#}"))?;
+        let engine = self.engine().map_err(|e| format!("{e:#}"))?;
         if engine.installed(&m.id).ok().flatten().is_none() {
             return Err(format!(
                 "{} isn't installed. It's in the store: app_install with id \"{}\".",
@@ -447,7 +447,7 @@ impl Gateway {
             "- A folder (folder, with folder set to its full path): saves items as new files into a folder in the user's home, e.g. their project; the user is asked each time.".into(),
         );
         if let Ok(catalog) = self.catalog() {
-            let engine = Engine::new().ok();
+            let engine = self.engine().ok();
             for m in catalog.listings.values().map(|l| &l.manifest) {
                 let Some(d) = &m.destination else { continue };
                 let installed = engine
@@ -499,6 +499,63 @@ impl Gateway {
             .collect()
     }
 
+    /// Checks every item against the never-capture list and what `dest` accepts.
+    fn validate_items(
+        &self,
+        client: &Client,
+        dest: &dyn Destination,
+        items: &[Item],
+    ) -> Result<(), String> {
+        let name = dest.name();
+        for item in items {
+            let source = broker::Source {
+                app: &item.source.app,
+                key: item.source.key.as_deref().unwrap_or(&item.source.app),
+                title: item.source.title.as_deref(),
+                exe: None,
+            };
+            match broker::never(&self.paths, &source) {
+                Ok(Some(rule)) => {
+                    self.audit_handoff(
+                        client,
+                        dest.id(),
+                        item,
+                        "refused",
+                        None,
+                        &format!("never-capture list: {rule}"),
+                    );
+                    return Err(format!(
+                        "{} comes from an app on OpenAgora's never-capture list, so it can't be sent anywhere.",
+                        item.id
+                    ));
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    self.audit_handoff(
+                        client,
+                        dest.id(),
+                        item,
+                        "refused",
+                        None,
+                        &format!("never-capture list unreadable: {e:#}"),
+                    );
+                    return Err(format!(
+                        "OpenAgora couldn't read its never-capture list ({e:#}), so {} wasn't sent.",
+                        item.id
+                    ));
+                }
+            }
+            if !destinations::takes(&dest.accepts(), &item.mime) {
+                return Err(format!(
+                    "{name} doesn't take {} ({}).",
+                    item.describe(),
+                    item.mime
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Asks the user, unless they always allow it, before Sunday hands
     /// `items` to `to`. Items from apps on the never-capture list never
     /// leave. On a yes, "once" grants are used up.
@@ -510,35 +567,7 @@ impl Gateway {
         what: &str,
     ) -> Result<(), String> {
         let name = dest.name().to_string();
-        for item in items {
-            let source = broker::Source {
-                app: &item.source.app,
-                key: item.source.key.as_deref().unwrap_or(&item.source.app),
-                title: item.source.title.as_deref(),
-                exe: None,
-            };
-            if let Ok(Some(rule)) = broker::never(&self.paths, &source) {
-                self.audit_handoff(
-                    client,
-                    dest.id(),
-                    item,
-                    "refused",
-                    None,
-                    &format!("never-capture list: {rule}"),
-                );
-                return Err(format!(
-                    "{} comes from an app on OpenAgora's never-capture list, so it can't be sent anywhere.",
-                    item.id
-                ));
-            }
-            if !destinations::takes(&dest.accepts(), &item.mime) {
-                return Err(format!(
-                    "{name} doesn't take {} ({}).",
-                    item.describe(),
-                    item.mime
-                ));
-            }
-        }
+        self.validate_items(client, dest, items)?;
         let mut pending = Vec::new();
         for item in items {
             let key = source_key(item);
@@ -857,6 +886,7 @@ impl Gateway {
         note: &str,
     ) -> Result<(), String> {
         let name = dest.name().to_string();
+        self.validate_items(client, dest, items)?;
         let always = matches!(
             broker::allowed(&self.paths, &client.id, "tasks", dest.id(), "tasks/*"),
             Ok(Some(Scope::Always))
@@ -864,15 +894,6 @@ impl Gateway {
         if always {
             // Starting tasks is allowed; the items still need their own yes.
             return self.approve(client, dest, items, "attach to a new task in");
-        }
-        for item in items {
-            if !destinations::takes(&dest.accepts(), &item.mime) {
-                return Err(format!(
-                    "{name} doesn't take {} ({}).",
-                    item.describe(),
-                    item.mime
-                ));
-            }
         }
         let attached = if items.is_empty() {
             String::new()

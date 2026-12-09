@@ -12,9 +12,9 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use serde_json::{Value, json};
 
-use crate::apps::{Engine, Status};
+use crate::apps::Status;
 use crate::audit::Entry;
-use crate::broker::{self, IMAGES, Scope};
+use crate::broker::{self, ANY, IMAGES, Scope, TEXT};
 use crate::desk::{self, Item, Kind};
 use crate::focus;
 use crate::gateway::{Choice, Gateway};
@@ -129,19 +129,24 @@ impl Target {
         }
     }
 
-    /// The target for the never-capture list, with the window title as last
-    /// seen.
-    pub(crate) fn source<'a>(&'a self, title: Option<&'a str>) -> broker::Source<'a> {
-        let (key, exe) = match self {
-            Target::Window(w) => (w.key.as_str(), w.exe.as_deref()),
-            Target::Tab { id, .. } => (id.as_str(), None),
+    /// Checks the never-capture list for this target with `title` as seen.
+    pub(crate) fn never(
+        &self,
+        paths: &crate::paths::Paths,
+        title: Option<&str>,
+    ) -> Result<Option<String>> {
+        let key = self.key();
+        let exe = match self {
+            Target::Window(w) => w.exe.as_deref(),
+            Target::Tab { .. } => None,
         };
-        broker::Source {
+        let source = broker::Source {
             app: self.app(),
-            key,
+            key: &key,
             title,
             exe,
-        }
+        };
+        broker::never(paths, &source)
     }
 
     /// What OpenAgora's window needs to capture it.
@@ -408,7 +413,7 @@ impl Gateway {
             return Ok(Some(Target::Window(w)));
         }
         if let Ok(catalog) = self.catalog() {
-            let engine = Engine::new().map_err(|e| format!("{e:#}"))?;
+            let engine = self.engine().map_err(|e| format!("{e:#}"))?;
             let tab = catalog
                 .listings
                 .values()
@@ -429,15 +434,42 @@ impl Gateway {
 
     /// What the broker says about capturing `target` for `client`.
     pub fn verdict(&self, client: &str, target: &Target) -> Result<Verdict> {
-        if let Some(rule) = broker::never(&self.paths, &target.source(target.title()))? {
+        self.verdict_for(client, target, IMAGES)
+    }
+
+    /// What the broker says about sharing `family` of `target` with `client`.
+    pub fn verdict_for(&self, client: &str, target: &Target, family: &str) -> Result<Verdict> {
+        if let Some(rule) = target.never(&self.paths, target.title())? {
             return Ok(Verdict::Never(rule));
         }
         Ok(
-            match broker::allowed(&self.paths, client, &target.key(), client, IMAGES)? {
+            match broker::allowed(&self.paths, client, &target.key(), client, family)? {
                 Some(scope) => Verdict::Allowed(scope),
                 None => Verdict::NotAllowed,
             },
         )
+    }
+
+    fn check_and_take_once(
+        &self,
+        client: &str,
+        target: &Target,
+        family: &str,
+    ) -> Result<Vec<broker::Grant>, Refusal> {
+        let once = match self.verdict_for(client, target, family).map_err(failed)? {
+            Verdict::Never(rule) => return Err(Refusal::Never(rule)),
+            Verdict::NotAllowed => return Err(Refusal::NotAllowed),
+            Verdict::Allowed(scope) => scope == Scope::Once,
+        };
+        if !once {
+            return Ok(Vec::new());
+        }
+        let taken = broker::take_once(&self.paths, client, &target.key(), client, family)
+            .map_err(failed)?;
+        if taken.is_empty() {
+            return Err(Refusal::NotAllowed);
+        }
+        Ok(taken)
     }
 
     /// Captures `target` for `client`, asked by `asker` (`user` for the
@@ -482,23 +514,15 @@ impl Gateway {
         purpose: Purpose,
     ) -> Result<Item, Refusal> {
         let target = self.refresh(target)?;
-        let once = match self.verdict(client, &target).map_err(failed)? {
-            Verdict::Never(rule) => return Err(Refusal::Never(rule)),
-            Verdict::NotAllowed => return Err(Refusal::NotAllowed),
-            Verdict::Allowed(scope) => scope == Scope::Once,
-        };
         let desktop = self.desktop().ok_or(Refusal::NoWindow)?;
         // A "once" grant is used up before capturing, so two captures can't
         // both use it, and given back if nothing comes of it.
-        if once
-            && !broker::use_once(&self.paths, client, &target.key(), client, IMAGES)
-                .map_err(failed)?
-        {
-            return Err(Refusal::NotAllowed);
-        }
+        let taken = self.check_and_take_once(client, &target, IMAGES)?;
         let result = self.capture_and_keep(&desktop, client, &target, purpose);
-        if once && result.is_err() {
-            let _ = broker::grant(&self.paths, grant_for(client, &target, Scope::Once));
+        if result.is_err() {
+            for grant in taken {
+                let _ = broker::grant(&self.paths, grant);
+            }
         }
         result
     }
@@ -550,8 +574,9 @@ impl Gateway {
         if title.is_none() && matches!(target, Target::Window(_)) {
             return Err(Refusal::NoTitle);
         }
-        if let Some(rule) =
-            broker::never(&self.paths, &target.source(title.as_deref())).map_err(failed)?
+        if let Some(rule) = target
+            .never(&self.paths, title.as_deref())
+            .map_err(failed)?
         {
             return Err(Refusal::Never(rule));
         }
@@ -591,20 +616,12 @@ impl Gateway {
 
     fn read_checked(&self, client: &str, target: &Target) -> Result<Item, Refusal> {
         let target = self.refresh(target)?;
-        let once = match self.verdict(client, &target).map_err(failed)? {
-            Verdict::Never(rule) => return Err(Refusal::Never(rule)),
-            Verdict::NotAllowed => return Err(Refusal::NotAllowed),
-            Verdict::Allowed(scope) => scope == Scope::Once,
-        };
-        if once
-            && !broker::use_once(&self.paths, client, &target.key(), client, IMAGES)
-                .map_err(failed)?
-        {
-            return Err(Refusal::NotAllowed);
-        }
+        let taken = self.check_and_take_once(client, &target, TEXT)?;
         let result = self.read_and_keep(client, &target);
-        if once && result.is_err() {
-            let _ = broker::grant(&self.paths, grant_for(client, &target, Scope::Once));
+        if result.is_err() {
+            for grant in taken {
+                let _ = broker::grant(&self.paths, grant);
+            }
         }
         result
     }
@@ -636,8 +653,9 @@ impl Gateway {
         if title.is_none() && matches!(target, Target::Window(_)) {
             return Err(Refusal::NoTitle);
         }
-        if let Some(rule) =
-            broker::never(&self.paths, &target.source(title.as_deref())).map_err(failed)?
+        if let Some(rule) = target
+            .never(&self.paths, title.as_deref())
+            .map_err(failed)?
         {
             return Err(Refusal::Never(rule));
         }
@@ -1189,7 +1207,7 @@ impl Gateway {
             None => "the app the user is in".to_string(),
         };
         let mut entry = Entry::new(&client.id, "allow_app", &target.key());
-        match self.verdict(&client.id, &target) {
+        match self.verdict_for(&client.id, &target, ANY) {
             Ok(Verdict::Never(rule)) => {
                 entry.decision = "refused".into();
                 entry.outcome = format!("never-capture list: {rule}");
@@ -1318,7 +1336,7 @@ fn grant_for(client: &str, target: &Target, scope: Scope) -> broker::Grant {
         source: target.key(),
         source_name: target.app().into(),
         destination: client.into(),
-        family: IMAGES.into(),
+        family: ANY.into(),
         scope,
         granted_at: state::now(),
     }

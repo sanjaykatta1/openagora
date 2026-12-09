@@ -493,3 +493,54 @@ fn pending_identity_cleanup_survives_a_missing_hermes_and_retries_during_setup()
     );
     assert_only_sunday(&env);
 }
+
+#[test]
+fn sunday_report_skips_version_poll_until_hermes_binary_changes() {
+    let env = Env::new();
+    env.install_hermes_by_hand();
+    env.ok(&["sunday", "setup", "--fresh"]);
+    let before = env.json(&["sunday", "status", "--json"]);
+    assert_eq!(before["version"], "0.21.6");
+    let count_versions = || {
+        env.hermes_calls()
+            .into_iter()
+            .filter(|c| c == "--version")
+            .count()
+    };
+    let initial_calls = count_versions();
+
+    // Unchanged hermes binary: repeated status checks use the cached version
+    // without spawning hermes --version again.
+    fs::write(env.hermes_root().join(".fake-version"), "0.22.0\n").unwrap();
+    assert_eq!(
+        env.json(&["sunday", "status", "--json"])["version"],
+        "0.21.6"
+    );
+    assert_eq!(
+        env.json(&["sunday", "status", "--json"])["version"],
+        "0.21.6"
+    );
+    assert_eq!(count_versions(), initial_calls);
+
+    // When the hermes binary on disk actually changes, sunday status detects
+    // the new metadata, queries live --version once, refreshes the record,
+    // and then avoids spawning on subsequent polls.
+    let bin = env.home.join(".local/bin/hermes");
+    let mut script = fs::read_to_string(&bin).unwrap();
+    script.push_str("\n# upgraded\n");
+    fs::write(&bin, script).unwrap();
+
+    let after = env.json(&["sunday", "status", "--json"]);
+    assert_eq!(after["version"], "0.22.0");
+    assert_eq!(count_versions(), initial_calls + 1);
+    assert!(
+        fs::read_to_string(env.data.join("state/hermes.profile.toml"))
+            .unwrap()
+            .contains("version = \"0.22.0\"")
+    );
+    assert_eq!(
+        env.json(&["sunday", "status", "--json"])["version"],
+        "0.22.0"
+    );
+    assert_eq!(count_versions(), initial_calls + 1);
+}

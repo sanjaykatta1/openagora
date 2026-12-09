@@ -59,6 +59,7 @@ pub struct Client {
     /// What the client said about itself in `initialize`.
     pub info: Mutex<Value>,
     elicitation: AtomicBool,
+    digest: bool,
 }
 
 impl Client {
@@ -68,7 +69,17 @@ impl Client {
             peer,
             info: Mutex::new(Value::Null),
             elicitation: AtomicBool::new(false),
+            digest: false,
         }
+    }
+
+    pub fn with_digest(mut self, digest: bool) -> Self {
+        self.digest = digest;
+        self
+    }
+
+    pub fn is_digest(&self) -> bool {
+        self.digest
     }
 
     /// Whether the client can ask its user a question on the server's behalf.

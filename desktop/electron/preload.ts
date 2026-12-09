@@ -35,6 +35,11 @@ contextBridge.exposeInMainWorld("openagora", {
     ipcRenderer.on("open-app", handler);
     return () => ipcRenderer.removeListener("open-app", handler);
   },
+  onDialogEscape: (callback: () => void) => {
+    const handler = () => callback();
+    ipcRenderer.on("dialog-escape", handler);
+    return () => ipcRenderer.removeListener("dialog-escape", handler);
+  },
   /** App tabs: the main process owns each app's page; this page only says
    *  where it shows one. */
   tabs: {

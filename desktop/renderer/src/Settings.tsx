@@ -32,6 +32,7 @@ export function Settings(props: {
   onOpenPage: (route: string) => void;
   onStopUsing: () => void;
   onRemove: () => void;
+  background: BackgroundState | null;
   onBackground: (state: BackgroundState) => void;
 }) {
   const tabs = TABS.filter((t) => props.sunday || !t.sunday);
@@ -42,7 +43,7 @@ export function Settings(props: {
       onOpenPage={props.onOpenPage} onStopUsing={props.onStopUsing} onRemove={props.onRemove} />,
     privacy: () => <PrivacySettings />,
     agents: () => <CodingAgentsSettings apps={props.apps} />,
-    memory: () => <MemorySettings onBackground={props.onBackground} />,
+    memory: () => <MemorySettings background={props.background} onBackground={props.onBackground} />,
     activity: () => <ActivitySettings />,
   };
   return (

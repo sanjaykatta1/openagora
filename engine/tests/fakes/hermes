@@ -143,6 +143,22 @@ case "$1" in
     done
     python3 -c 'import json, sys; print(json.dumps({"prompt": sys.argv[1], "skill": sys.argv[2], "toolsets": sys.argv[3]}))' \
       "$prompt" "$skill" "$toolsets" >> "$home/.fake-oneshots"
+    if [ -n "$FAKE_DIGEST_MCP_PROBE" ]; then
+      : > "$home/.fake-mcp-replies"
+      (
+        printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"hermes","version":"0"}}}\n'
+        printf '{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}\n'
+        printf '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"coding_activity","arguments":{}}}\n'
+        printf '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"coding_session","arguments":{"agent":"codex","id":"legacy-1111"}}}\n'
+        printf '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"coding_session","arguments":{"agent":"t3code","id":"thread-1"}}}\n'
+        i=0
+        while [ $i -lt 50 ]; do
+          grep -q '"id":4' "$home/.fake-mcp-replies" 2>/dev/null && break
+          sleep 0.1
+          i=$((i + 1))
+        done
+      ) | "$OPENAGORA_HOME/bin/openagora" mcp --client sunday > "$home/.fake-mcp-replies" 2>/dev/null
+    fi
     # A turn takes a while: long enough for the user to act meanwhile.
     [ -n "$FAKE_ONESHOT_DELAY" ] && sleep "$FAKE_ONESHOT_DELAY"
     echo "Saved 2 decisions to memory."

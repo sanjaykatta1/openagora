@@ -54,6 +54,10 @@ async function run() {
   await row.locator('.row-main').click();
   await heading(page, 'Handy');
   await page.getByText('Follow Handy’s own setup for dictation.').waitFor();
+  await page.getByRole('button', { name: '‹ Library' }).click();
+  await heading(page, 'Library');
+  await row.locator('.row-main').click();
+  await heading(page, 'Handy');
   await page.getByRole('button', { name: '‹ Library' }).waitFor();
   await page.getByRole('button', { name: 'Reinstall…' }).click();
   const dialog = page.getByRole('dialog', { name: 'Install Handy?' });

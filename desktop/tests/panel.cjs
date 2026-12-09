@@ -107,6 +107,40 @@ async function run() {
   await dialog.getByRole('button', { name: 'Allow once' }).click();
   assert.deepEqual((await daemon.reply('ask-1')).result, { allowed: true, choice: 'once' });
 
+  // Escape inside the panel's <webview> dismisses an active confirm first
+  // without hiding the panel; pressing Escape in the <webview> with no
+  // confirm pending hides the panel.
+  const sendEscapeToWebview = (host) => app.evaluate(({ webContents }, hostKind) => {
+    const win = hostKind === 'panel' ? globalThis.openagoraTest.panel() : globalThis.openagoraTest.main();
+    const view = webContents.getAllWebContents().find((c) => !c.isDestroyed() && c.getType() === 'webview' && c.hostWebContents === win.webContents);
+    if (!view) throw new Error(`no webview in ${hostKind}`);
+    view.focus();
+    view.sendInputEvent({ type: 'keyDown', keyCode: 'Escape' });
+    view.sendInputEvent({ type: 'keyUp', keyCode: 'Escape' });
+  }, host);
+  daemon.send({ id: 'ask-esc-panel', method: 'confirm/ask', params: {
+    client: 'sunday', title: 'Confirm via webview escape?', message: 'Escape check.',
+  } });
+  await panel.getByRole('alertdialog', { name: 'Confirm via webview escape?' }).waitFor();
+  await sendEscapeToWebview('panel');
+  assert.deepEqual((await daemon.reply('ask-esc-panel')).result, { allowed: false });
+  assert.equal(await panelVisible(app), true);
+  await sendEscapeToWebview('panel');
+  await waitFor(async () => !(await panelVisible(app)), 'the panel to hide on webview Escape');
+
+  // Closing/hiding the panel while a confirm is pending settles it immediately.
+  await press(app);
+  await waitFor(async () => await panelVisible(app), 'the panel to reopen');
+  daemon.send({ id: 'ask-hide-panel', method: 'confirm/ask', params: {
+    client: 'sunday', title: 'Cancelled when panel closes?', message: 'Close check.',
+  } });
+  await panel.getByRole('alertdialog', { name: 'Cancelled when panel closes?' }).waitFor();
+  await app.evaluate(() => globalThis.openagoraTest.panel().close());
+  await waitFor(async () => !(await panelVisible(app)), 'the panel to close with pending confirm');
+  assert.deepEqual((await daemon.reply('ask-hide-panel')).result, { allowed: false });
+  await press(app);
+  await panel.getByText('Sunday can’t see Web notes yet.').waitFor();
+
   // The clipboard goes on the desk for Sunday.
   const deskAdds = [];
   daemon.handle('desk/add', (params) => { deskAdds.push(params); return { id: 'd-aaaaaaaaaa' }; });
@@ -234,8 +268,23 @@ async function run() {
   await panel.keyboard.press("Escape");
   await waitFor(async () => !(await panelVisible(app)), "the panel to hide");
 
-  // Closing the window keeps OpenAgora running, so the shortcut still works.
+  // Escape inside main window's Sunday dashboard <webview> closes an open Dialog.
+  await app.evaluate(() => { globalThis.fake.connected = false; });
+  await page.getByRole('button', { name: /^Sunday/ }).click();
+  await page.getByRole('button', { name: 'Connect…' }).click();
+  const connectDialog = page.getByRole('dialog', { name: 'Let Sunday use OpenAgora?' });
+  await connectDialog.waitFor();
+  await sendEscapeToWebview('main');
+  await waitFor(async () => (await connectDialog.count()) === 0, 'ConnectDialog to close on Escape inside main dashboard webview');
+
+  // Closing the window keeps OpenAgora running, so the shortcut still works;
+  // any pending confirm on the main window resolves as disallowed immediately.
+  daemon.send({ id: 'ask-close-main', method: 'confirm/ask', params: {
+    client: 'sunday', title: 'Cancelled on main close?', message: 'Main close check.',
+  } });
+  await page.getByRole('alertdialog', { name: 'Cancelled on main close?' }).waitFor();
   await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().find((w) => !w.webContents.getURL().endsWith('#panel') && w.webContents.getURL().endsWith('index.html'))?.close());
+  assert.deepEqual((await daemon.reply('ask-close-main')).result, { allowed: false });
   await new Promise((r) => setTimeout(r, 500));
   verdict = 'not-allowed';
   await press(app);

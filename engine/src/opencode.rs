@@ -344,21 +344,34 @@ impl OpenCode {
         .stderr(out);
         let mut child = process::spawn_detached(&mut cmd)
             .with_context(|| format!("starting {} serve", exe.display()))?;
+        let pid = child.id();
         let server = Server {
             api: Api::V1,
             port,
             password: Some(password.clone()),
         };
-        process::wait_healthy(&mut child, Duration::from_secs(30), || server.healthy())
-            .with_context(|| format!("{NAME}'s server didn't come up (see {})", log.display()))?;
-        state::write_private(
+        if let Err(e) =
+            process::wait_healthy(&mut child, Duration::from_secs(30), || server.healthy())
+        {
+            let _ = process::stop(pid, Duration::from_secs(5));
+            let _ = child.wait();
+            return Err(e).with_context(|| {
+                format!("{NAME}'s server didn't come up (see {})", log.display())
+            });
+        }
+        if let Err(e) = state::write_private(
             &run_file(&self.paths),
             &Run {
-                pid: child.id(),
+                pid,
                 port,
                 password,
             },
-        )?;
+        ) {
+            let _ = process::stop(pid, Duration::from_secs(5));
+            let _ = child.wait();
+            return Err(e);
+        }
+        process::reap(child);
         Ok(server)
     }
 
@@ -891,9 +904,8 @@ impl Destination for OpenCode {
                 out.push_str(&format!("[{NAME} reported a problem: {error}]\n\n"));
             }
         }
-        if out.len() > MAX_RESULT {
-            let cut: String = out.chars().take(MAX_RESULT).collect();
-            out = format!("{cut}\n[Shortened: read the rest in {NAME}.]");
+        if let Some((cut, _)) = out.char_indices().nth(MAX_RESULT) {
+            out = format!("{}\n[Shortened: read the rest in {NAME}.]", &out[..cut]);
         }
         Ok(if out.trim().is_empty() {
             "Nothing yet.".into()

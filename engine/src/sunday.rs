@@ -117,15 +117,38 @@ impl Hermes {
     }
 
     fn run(&self, args: &[&str], timeout: Duration) -> Result<Output> {
-        process::output_within(Command::new(&self.exe).args(args), timeout)
+        self.run_with_env(args, timeout, &[])
+    }
+
+    fn run_with_env(
+        &self,
+        args: &[&str],
+        timeout: Duration,
+        envs: &[(&str, &str)],
+    ) -> Result<Output> {
+        let mut cmd = Command::new(&self.exe);
+        cmd.args(args);
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        process::output_within(&mut cmd, timeout)
             .with_context(|| format!("running hermes {}", args.join(" ")))
     }
 
     /// `hermes -p <profile> <args…>`
     fn run_in_profile(&self, args: &[&str], timeout: Duration) -> Result<Output> {
+        self.run_in_profile_with_env(args, timeout, &[])
+    }
+
+    fn run_in_profile_with_env(
+        &self,
+        args: &[&str],
+        timeout: Duration,
+        envs: &[(&str, &str)],
+    ) -> Result<Output> {
         let mut all = vec!["-p", self.profile.as_str()];
         all.extend_from_slice(args);
-        self.run(&all, timeout)
+        self.run_with_env(&all, timeout, envs)
     }
 
     /// The installed version, or None if Hermes doesn't say.
@@ -231,14 +254,9 @@ impl Hermes {
             );
         }
         let text = String::from_utf8_lossy(&out.stdout);
-        let json = text
-            .lines()
-            .map(str::trim)
-            .rfind(|line| !line.is_empty())
-            .unwrap_or("null");
-        Ok(Some(serde_json::from_str(json).with_context(|| {
-            format!("unexpected output from hermes config get {key}: {text}")
-        })?))
+        let value = parse_config_json(&text)
+            .with_context(|| format!("unexpected output from hermes config get {key}: {text}"))?;
+        Ok(Some(value))
     }
 
     /// `hermes -p <profile> plugins install <name> --enable --yes-deps`: a
@@ -265,7 +283,11 @@ impl Hermes {
     /// `hermes -p <profile> -z <prompt> -s <skill> -t <toolsets>`: one turn of
     /// Sunday's, with only those toolsets. Returns its answer.
     pub fn oneshot(&self, prompt: &str, skill: &str, toolsets: &str) -> Result<String> {
-        let out = self.run_in_profile(&["-z", prompt, "-s", skill, "-t", toolsets], ONESHOT)?;
+        let out = self.run_in_profile_with_env(
+            &["-z", prompt, "-s", skill, "-t", toolsets],
+            ONESHOT,
+            &[("OPENAGORA_DIGEST", "1")],
+        )?;
         let answer = String::from_utf8_lossy(&out.stdout).to_string();
         check(out, &["-p", &self.profile, "-z", "…"])?;
         Ok(answer)
@@ -280,6 +302,27 @@ impl Hermes {
     }
 }
 
+fn parse_config_json(text: &str) -> serde_json::Result<serde_json::Value> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(serde_json::Value::Null);
+    }
+    if let Ok(value) = serde_json::from_str(trimmed) {
+        return Ok(value);
+    }
+    let mut offset = 0usize;
+    for segment in text.split_inclusive('\n') {
+        let candidate = text[offset..].trim();
+        if !candidate.is_empty() {
+            if let Ok(value) = serde_json::from_str(candidate) {
+                return Ok(value);
+            }
+        }
+        offset += segment.len();
+    }
+    serde_json::from_str(trimmed)
+}
+
 fn check(out: Output, args: &[&str]) -> Result<()> {
     if out.status.success() {
         return Ok(());
@@ -290,6 +333,33 @@ fn check(out: Output, args: &[&str]) -> Result<()> {
         String::from_utf8_lossy(&out.stderr)
     );
     bail!("hermes {} failed: {}", args.join(" "), text.trim())
+}
+
+fn profile_lock(engine: &Engine, m: &Manifest) -> PathBuf {
+    engine
+        .paths
+        .agent_profile_file(&m.id)
+        .with_extension("toml.lock")
+}
+
+fn exe_stamp(path: &Path) -> Option<(u64, u32, u64)> {
+    let meta = fs::metadata(path).ok()?;
+    let dur = meta
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
+    Some((dur.as_secs(), dur.subsec_nanos(), meta.len()))
+}
+
+fn profile_stamp(rec: &AgentProfile) -> Option<(u64, u32, u64)> {
+    Some((rec.exe_mtime_secs?, rec.exe_mtime_nanos?, rec.exe_len?))
+}
+
+fn set_exe_stamp(rec: &mut AgentProfile, stamp: Option<(u64, u32, u64)>) {
+    rec.exe_mtime_secs = stamp.map(|s| s.0);
+    rec.exe_mtime_nanos = stamp.map(|s| s.1);
+    rec.exe_len = stamp.map(|s| s.2);
 }
 
 pub fn record(engine: &Engine, m: &Manifest) -> Result<Option<AgentProfile>> {
@@ -337,6 +407,7 @@ pub fn merge_soul(existing: Option<&str>, block: &str) -> String {
 
 /// Writes Sunday's block into the profile's SOUL.md. Returns whether it changed.
 pub fn write_soul(dir: &Path) -> Result<bool> {
+    let _lock = state::lock(&dir.join(".SOUL.md.openagora-lock"))?;
     let path = dir.join("SOUL.md");
     let existing = match fs::read_to_string(&path) {
         Ok(text) => Some(text),
@@ -347,9 +418,15 @@ pub fn write_soul(dir: &Path) -> Result<bool> {
     if existing.as_deref() == Some(merged.as_str()) {
         return Ok(false);
     }
-    let tmp = dir.join(".SOUL.md.openagora-tmp");
-    fs::write(&tmp, &merged).with_context(|| format!("writing {}", tmp.display()))?;
-    fs::rename(&tmp, &path).with_context(|| format!("writing {}", path.display()))?;
+    let tmp = state::unique_tmp(&path, "tmp");
+    if let Err(e) = fs::write(&tmp, &merged) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("writing {}", tmp.display()));
+    }
+    if let Err(e) = fs::rename(&tmp, &path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("writing {}", path.display()));
+    }
     Ok(true)
 }
 
@@ -407,8 +484,24 @@ pub fn report(engine: &Engine, m: &Manifest) -> Result<Report> {
         .and_then(|r| r.version.as_deref())
         .and_then(|v| Version::from_hermes_output(&format!("Hermes Agent v{v}")));
     let (profile, dir) = match (&saved, &hermes) {
-        (Some(saved), Some(_)) if has_block(Path::new(&saved.dir)) => {
-            (ProfileState::Ready, Some(PathBuf::from(&saved.dir)))
+        (Some(saved_rec), Some(hermes)) if has_block(Path::new(&saved_rec.dir)) => {
+            let live_stamp = exe_stamp(&hermes.exe);
+            let need_refresh = saved_rec.version.is_none()
+                || (live_stamp.is_some() && profile_stamp(saved_rec) != live_stamp);
+            if need_refresh {
+                if let Some(live) = hermes.version() {
+                    if Some(live) != version || profile_stamp(saved_rec) != live_stamp {
+                        let _lock = state::lock(&profile_lock(engine, m))?;
+                        if let Some(mut cur) = record(engine, m)? {
+                            cur.version = Some(live.to_string());
+                            set_exe_stamp(&mut cur, live_stamp);
+                            state::write(&engine.paths.agent_profile_file(&m.id), &cur)?;
+                        }
+                    }
+                    version = Some(live);
+                }
+            }
+            (ProfileState::Ready, Some(PathBuf::from(&saved_rec.dir)))
         }
         (_, None) => (ProfileState::Unknown, None),
         (_, Some(hermes)) => {
@@ -444,6 +537,7 @@ pub fn setup(
     start: Option<Start>,
     use_existing: bool,
 ) -> Result<AgentProfile> {
+    let _lock = state::lock(&profile_lock(engine, m))?;
     let hermes = Hermes::find(engine, m).with_context(|| {
         format!(
             "{} is not installed. Install it first: openagora install {}",
@@ -499,6 +593,7 @@ pub fn setup(
         }
     };
     write_soul(&dir)?;
+    let stamp = exe_stamp(&hermes.exe);
     let profile = AgentProfile {
         deletion_pending: false,
         profile: hermes.profile.clone(),
@@ -507,6 +602,9 @@ pub fn setup(
         set_up_at: state::now(),
         connected: previous.as_ref().is_some_and(|p| p.connected),
         hooks_auto_accept_before: previous.and_then(|p| p.hooks_auto_accept_before),
+        exe_mtime_secs: stamp.map(|s| s.0),
+        exe_mtime_nanos: stamp.map(|s| s.1),
+        exe_len: stamp.map(|s| s.2),
     };
     state::write(&engine.paths.agent_profile_file(&m.id), &profile)?;
     Ok(profile)
@@ -552,7 +650,15 @@ pub fn install_skills(paths: &crate::paths::Paths) -> Result<PathBuf> {
             fs::create_dir_all(dir)?;
         }
         if fs::read_to_string(&file).ok().as_deref() != Some(*text) {
-            fs::write(&file, text).with_context(|| format!("writing {}", file.display()))?;
+            let tmp = state::unique_tmp(&file, "tmp");
+            if let Err(e) = fs::write(&tmp, text) {
+                let _ = fs::remove_file(&tmp);
+                return Err(e).with_context(|| format!("writing {}", tmp.display()));
+            }
+            if let Err(e) = fs::rename(&tmp, &file) {
+                let _ = fs::remove_file(&tmp);
+                return Err(e).with_context(|| format!("writing {}", file.display()));
+            }
         }
     }
     Ok(root)
@@ -564,6 +670,7 @@ pub fn install_skills(paths: &crate::paths::Paths) -> Result<PathBuf> {
 /// Returns the names of other MCP servers the profile already had (from a
 /// copied setup): they are left alone, and the user is told.
 pub fn connect(engine: &Engine, m: &Manifest) -> Result<Vec<String>> {
+    let _lock = state::lock(&profile_lock(engine, m))?;
     let mut saved = record(engine, m)?
         .context("Sunday isn't set up yet. Set it up first: openagora sunday setup")?;
     let hermes = Hermes::find(engine, m).with_context(|| format!("{} is not installed", m.name))?;
@@ -626,6 +733,7 @@ pub fn connect(engine: &Engine, m: &Manifest) -> Result<Vec<String>> {
 
 /// Undoes `connect`, leaving every other setting in the profile as it is.
 pub fn disconnect(engine: &Engine, m: &Manifest) -> Result<()> {
+    let _lock = state::lock(&profile_lock(engine, m))?;
     let Some(mut saved) = record(engine, m)? else {
         return Ok(());
     };
@@ -683,10 +791,12 @@ pub fn prepare_start(engine: &Engine, m: &Manifest) -> Result<()> {
 
 /// Re-reads the version after an update.
 pub fn refresh_version(engine: &Engine, m: &Manifest) -> Result<()> {
+    let _lock = state::lock(&profile_lock(engine, m))?;
     let (Some(hermes), Some(mut saved)) = (Hermes::find(engine, m), record(engine, m)?) else {
         return Ok(());
     };
     saved.version = hermes.version().map(|v| v.to_string());
+    set_exe_stamp(&mut saved, exe_stamp(&hermes.exe));
     state::write(&engine.paths.agent_profile_file(&m.id), &saved)
 }
 
@@ -697,6 +807,7 @@ pub fn remove_profile(engine: &Engine, m: &Manifest) -> Result<Option<String>> {
     if let Status::Running(_) = engine.status(&m.id)? {
         engine.stop(m)?;
     }
+    let _lock = state::lock(&profile_lock(engine, m))?;
     let saved = record(engine, m)?;
     let note = match Hermes::find(engine, m) {
         Some(hermes) => match hermes.profile_dir()? {
@@ -707,6 +818,7 @@ pub fn remove_profile(engine: &Engine, m: &Manifest) -> Result<Option<String>> {
                         deletion_pending: true, profile: hermes.profile.clone(),
                         dir: dir.display().to_string(), version: None,
                         set_up_at: state::now(), connected: false, hooks_auto_accept_before: None,
+                        exe_mtime_secs: None, exe_mtime_nanos: None, exe_len: None,
                     });
                     pending.deletion_pending = true;
                     state::write(&engine.paths.agent_profile_file(&m.id), &pending)?;
@@ -811,5 +923,19 @@ mod tests {
         let soul = fs::read_to_string(dir.path().join("SOUL.md")).unwrap();
         assert!(soul.contains("Your name is Sunday"));
         assert!(has_block(dir.path()));
+    }
+
+    #[test]
+    fn parses_multiline_and_prefixed_config_json() {
+        let multi = "[\n  {\n    \"command\": \"/x/openagora sunday-hook\"\n  }\n]\n";
+        let v = parse_config_json(multi).unwrap();
+        assert_eq!(v.as_array().unwrap().len(), 1);
+
+        let prefixed =
+            "Loading Hermes config...\n{\n  \"openagora\": {\n    \"command\": \"/x\"\n  }\n}\n";
+        let v = parse_config_json(prefixed).unwrap();
+        assert_eq!(v["openagora"]["command"], "/x");
+
+        assert_eq!(parse_config_json("  \n").unwrap(), serde_json::Value::Null);
     }
 }

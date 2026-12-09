@@ -511,6 +511,7 @@ pub fn tasks(paths: &Paths) -> Result<Vec<Task>> {
     };
     let mut all: Vec<Task> = entries
         .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "toml"))
         .filter_map(|e| state::read::<Task>(&e.path()).ok().flatten())
         .collect();
     all.sort_by_key(|t| std::cmp::Reverse(t.created_at));

@@ -678,7 +678,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                 SundayCmd::Memory { action } => {
                     match action.unwrap_or(MemoryCmd::Status { json: false }) {
                         MemoryCmd::Status { json } => {
-                            let status = memory::status(&engine, m)?;
+                            let status = memory::status(&engine, &catalog, m)?;
                             if json {
                                 println!("{}", serde_json::to_string_pretty(&status)?);
                             } else {
@@ -726,7 +726,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                             println!("Sunday uses Hermes's built-in memory only.");
                         }
                         MemoryCmd::Digest { state, yes } if state == "on" => {
-                            let agents = memory::readable_agents();
+                            let agents = memory::readable_agents(&engine, &catalog);
                             let names: Vec<&str> = agents.iter().map(|(_, n)| n.as_str()).collect();
                             let question = format!(
                                 "Keep Sunday's memory up to date with your coding sessions? Every two hours while OpenAgora runs, if a session changed, Sunday reads your sessions{} and saves what's worth remembering: decisions, conventions, open problems (with Hermes's one-shot mode, `hermes -p sunday -z …`, and only memory and OpenAgora's tools). Sunday may then always read those sessions; what it reads goes to the model provider it uses, and each run costs one turn.",
@@ -977,7 +977,9 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                     }
                 }
                 SessionsCmd::Allow { agent } => {
-                    let Some((id, name)) = memory::readable_agents()
+                    let catalog = load_catalog(&cli.catalog)?;
+                    let engine = Engine::new()?;
+                    let Some((id, name)) = memory::readable_agents(&engine, &catalog)
                         .into_iter()
                         .find(|(id, _)| *id == agent)
                     else {
@@ -1603,7 +1605,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                         Some(other) => {
                             anyhow::bail!("{other:?} isn't a coding agent (see openagora agents)")
                         }
-                        None => ("sunday".to_string(), broker::IMAGES),
+                        None => ("sunday".to_string(), broker::ANY),
                     };
                     broker::grant(
                         &paths,

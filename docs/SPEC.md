@@ -151,7 +151,7 @@ Details as built:
 - `install` shows the listing and its steps and asks first (`--yes` skips the
   question; without a terminal it refuses unless `--yes` is given). Downloads
   come from the app's latest GitHub release and are checked against the SHA-256
-  digest GitHub publishes. Any failure removes the app's folder, so a failed
+  digest GitHub publishes; an asset without one is refused. Any failure removes the app's folder, so a failed
   install leaves nothing behind. The agent is never reinstalled over an existing
   install: if it is already on the computer, `install` adopts it.
 - `adopt` records an app whose `provides` is already present. Uninstalling an

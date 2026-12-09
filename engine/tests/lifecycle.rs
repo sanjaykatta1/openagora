@@ -263,12 +263,18 @@ url_from_log_after = "Pairing URL: "
 }
 
 /// A fake GitHub API whose latest release of example/dl holds `bytes`, plus a
-/// `.sig` decoy the listing's `dl-*.tar.gz` pattern must not match.
+/// `.sig` decoy the listing's `dl-*.tar.gz` pattern must not match. An empty
+/// `digest` is reported as `null`, as GitHub does for some assets.
 fn serve_release(bytes: Vec<u8>, digest: String) -> String {
     let asset_base = serve(vec![("/dl-1.2.3.tar.gz".into(), bytes)]);
+    let digest = if digest.is_empty() {
+        "null".to_string()
+    } else {
+        format!("\"{digest}\"")
+    };
     let release = format!(
         r#"{{"tag_name":"v1.2.3","assets":[
-            {{"name":"dl-1.2.3.tar.gz","browser_download_url":"{asset_base}/dl-1.2.3.tar.gz","digest":"{digest}"}},
+            {{"name":"dl-1.2.3.tar.gz","browser_download_url":"{asset_base}/dl-1.2.3.tar.gz","digest":{digest}}},
             {{"name":"dl-1.2.3.tar.gz.sig","browser_download_url":"{asset_base}/x","digest":null}}
         ]}}"#
     );
@@ -327,6 +333,20 @@ fn bad_checksum_installs_nothing() {
     let out = run(&env, &["install", "dl", "--yes"]);
     assert!(!out.status.success());
     assert!(stderr(&out).contains("checksum"), "{}", stderr(&out));
+    assert!(!env.home.join("apps/dl").exists());
+    assert!(!env.home.join("state/dl.toml").exists());
+}
+
+#[test]
+fn missing_checksum_installs_nothing() {
+    let env = setup(Some(""));
+    let out = run(&env, &["install", "dl", "--yes"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("no SHA-256 checksum"),
+        "{}",
+        stderr(&out)
+    );
     assert!(!env.home.join("apps/dl").exists());
     assert!(!env.home.join("state/dl.toml").exists());
 }

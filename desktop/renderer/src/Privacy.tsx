@@ -2,8 +2,8 @@
 // see, what Sunday may hand over without asking, and the never-capture list.
 // The engine keeps and enforces all of it; this page shows it and passes the
 // user's changes on.
-import { useState } from "react";
-import { bridge, type Grant } from "./api";
+import { memo, useState } from "react";
+import { bridge, type BrokerState, type Grant } from "./api";
 import { clientName } from "./Confirm";
 import { Row, useAction, useEngine } from "./ui";
 
@@ -12,8 +12,16 @@ const handoff = (g: Grant) => g.type === "tasks/*" ? `Start tasks in ${clientNam
   : g.type === "act/*" ? `Use ${clientName(g.destination)}’s tools`
   : `${g.source_name} → ${clientName(g.destination)}`;
 
-export function PrivacySettings() {
-  const [broker, reload] = useEngine((b) => b.broker.state());
+export const PrivacySettings = memo(function PrivacySettings(props: {
+  initial?: BrokerState | null;
+  ready?: boolean;
+  onUpdate?: (value: BrokerState) => void;
+}) {
+  const [broker, reload] = useEngine((b) => b.broker.state(), {
+    initial: props.initial,
+    ready: props.ready,
+    onUpdate: props.onUpdate,
+  });
   const [desktop] = useEngine((b) => b.desktopSettings());
   const { run, busy } = useAction(reload);
   const [neverApp, setNeverApp] = useState("");
@@ -91,4 +99,4 @@ export function PrivacySettings() {
       </section>
     </>
   );
-}
+});

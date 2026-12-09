@@ -10,7 +10,7 @@
 //   Graphics Capture; on Wayland the system's own dialog lets the user pick
 //   the window.
 
-import { app, BrowserWindow, desktopCapturer, nativeImage, session, systemPreferences, type NativeImage, type WebContents } from "electron";
+import { app, BrowserWindow, desktopCapturer, session, systemPreferences, type NativeImage, type WebContents } from "electron";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import type { CaptureTarget, Picture } from "./engine-link";
@@ -51,9 +51,27 @@ export function encode(image: NativeImage, maxEdge: number): Picture {
   return { type, data: bytes.toString("base64"), width, height };
 }
 
+const GRABBER_IDLE_MS = 30_000;
 /** The window currently being handed to the hidden capture page. */
 let granting: { id: string; name: string } | null = null;
 let grabber: BrowserWindow | null = null;
+let grabberIdleTimer: NodeJS.Timeout | null = null;
+
+function clearGrabberIdle(): void {
+  if (grabberIdleTimer) {
+    clearTimeout(grabberIdleTimer);
+    grabberIdleTimer = null;
+  }
+}
+
+function scheduleGrabberIdle(): void {
+  clearGrabberIdle();
+  grabberIdleTimer = setTimeout(() => {
+    grabberIdleTimer = null;
+    if (!granting) resetGrabber();
+  }, GRABBER_IDLE_MS);
+  grabberIdleTimer.unref?.();
+}
 
 /** Whether a page may use the camera, the microphone or the screen: only
  *  OpenAgora's hidden capture page, while it captures what the engine asked
@@ -63,8 +81,9 @@ export function mayCapture(contents: WebContents | null | undefined, requestingU
     && contents.id === grabber.webContents.id && requestingUrl === CAPTURE_PAGE_URL;
 }
 
-/** Closes the capture page, after a capture that hung. */
+/** Closes the capture page, after a capture that hung or idle timeout. */
 function resetGrabber(): void {
+  clearGrabberIdle();
   granting = null;
   const window = grabber;
   grabber = null;
@@ -114,39 +133,71 @@ async function grabberWindow(): Promise<BrowserWindow> {
   return window;
 }
 
-/** Runs in the hidden page: one frame of the granted window, as base64 PNG. */
-const GRAB_FRAME = `(async () => {
-  let stream;
-  try {
-    stream = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: 5 }, audio: false });
-  } catch (error) {
-    throw new Error((error && error.name ? error.name + ": " : "") + (error && error.message || String(error)));
-  }
-  try {
-    const [track] = stream.getVideoTracks();
-    const capture = new ImageCapture(track);
-    let frame = null;
-    // The first frames of a new capture can still be blank.
-    for (let attempt = 0; attempt < 6; attempt++) {
-      frame = await capture.grabFrame();
-      const probe = new OffscreenCanvas(16, 16).getContext("2d");
-      probe.drawImage(frame, 0, 0, 16, 16);
-      const pixels = probe.getImageData(0, 0, 16, 16).data;
-      let lit = false;
-      for (let i = 0; i < pixels.length; i += 4) if (pixels[i] || pixels[i + 1] || pixels[i + 2]) { lit = true; break; }
-      if (lit) break;
-      await new Promise((r) => setTimeout(r, 150));
+/** Runs in the hidden page: one frame of the granted window, resized to
+ *  `maxEdge` and encoded once (PNG, or JPEG when large). */
+function grabFrameScript(maxEdge: number): string {
+  return `(async () => {
+    let stream;
+    try {
+      stream = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: 5 }, audio: false });
+    } catch (error) {
+      throw new Error((error && error.name ? error.name + ": " : "") + (error && error.message || String(error)));
     }
-    const canvas = new OffscreenCanvas(frame.width, frame.height);
-    canvas.getContext("2d").drawImage(frame, 0, 0);
-    const bytes = new Uint8Array(await (await canvas.convertToBlob({ type: "image/png" })).arrayBuffer());
-    let binary = "";
-    for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
-    return btoa(binary);
-  } finally {
-    stream.getTracks().forEach((track) => track.stop());
-  }
-})()`;
+    let frame = null;
+    try {
+      const [track] = stream.getVideoTracks();
+      const capture = new ImageCapture(track);
+      const probeCanvas = new OffscreenCanvas(16, 16);
+      const probe = probeCanvas.getContext("2d");
+      // The first frames of a new capture can still be blank.
+      for (let attempt = 0; attempt < 6; attempt++) {
+        const candidate = await capture.grabFrame();
+        let lit = false;
+        if (probe) {
+          probe.drawImage(candidate, 0, 0, 16, 16);
+          const pixels = probe.getImageData(0, 0, 16, 16).data;
+          for (let i = 0; i < pixels.length; i += 4) {
+            if (pixels[i] || pixels[i + 1] || pixels[i + 2]) { lit = true; break; }
+          }
+        } else {
+          lit = true;
+        }
+        frame = candidate;
+        if (lit || attempt === 5) break;
+        candidate.close();
+        frame = null;
+        await new Promise((r) => setTimeout(r, 150));
+      }
+      if (!frame) throw new Error("the capture came back empty");
+      const srcW = frame.displayWidth || frame.codedWidth;
+      const srcH = frame.displayHeight || frame.codedHeight;
+      if (!srcW || !srcH) throw new Error("the capture came back empty");
+      let width = srcW;
+      let height = srcH;
+      if (Math.max(srcW, srcH) > ${maxEdge}) {
+        if (srcW >= srcH) {
+          width = ${maxEdge};
+          height = Math.max(1, Math.round((srcH * ${maxEdge}) / srcW));
+        } else {
+          height = ${maxEdge};
+          width = Math.max(1, Math.round((srcW * ${maxEdge}) / srcH));
+        }
+      }
+      const canvas = new OffscreenCanvas(width, height);
+      canvas.getContext("2d").drawImage(frame, 0, 0, width, height);
+      let blob = await canvas.convertToBlob({ type: "image/png" });
+      let type = "image/png";
+      if (blob.size > ${PNG_LIMIT}) {
+        blob = await canvas.convertToBlob({ type: "image/jpeg", quality: 0.85 });
+        type = "image/jpeg";
+      }
+      return { type, width, height, bytes: new Uint8Array(await blob.arrayBuffer()) };
+    } finally {
+      if (frame) frame.close();
+      stream.getTracks().forEach((track) => track.stop());
+    }
+  })()`;
+}
 
 let queue: Promise<unknown> = Promise.resolve();
 
@@ -157,16 +208,28 @@ function oneAtATime<T>(work: () => Promise<T>): Promise<T> {
   return next;
 }
 
-async function captureSource(source: { id: string; name: string }): Promise<NativeImage> {
+async function captureSource(source: { id: string; name: string }, maxEdge: number): Promise<Picture> {
+  clearGrabberIdle();
   const window = await grabberWindow();
   const mine = { ...source };
   granting = mine;
   try {
-    const base64: string = await window.webContents.executeJavaScript(GRAB_FRAME, true);
-    return nativeImage.createFromBuffer(Buffer.from(base64, "base64"));
+    const result = await window.webContents.executeJavaScript(grabFrameScript(maxEdge), true) as {
+      type: string;
+      width: number;
+      height: number;
+      bytes: Uint8Array;
+    };
+    return {
+      type: result.type,
+      data: Buffer.from(result.bytes.buffer, result.bytes.byteOffset, result.bytes.byteLength).toString("base64"),
+      width: result.width,
+      height: result.height,
+    };
   } finally {
     // A capture that hung and finishes late leaves the next one alone.
     if (granting === mine) granting = null;
+    scheduleGrabberIdle();
   }
 }
 
@@ -219,11 +282,11 @@ async function captureNow(target: CaptureTarget, maxEdge: number): Promise<Pictu
       if (sources.length !== 1) throw new Error(sources.length === 0 ? "no window was picked" : "the system didn't ask which window to capture");
       const [picked] = sources;
       const name = picked.name || undefined;
-      return { ...encode(await captureSource({ id: picked.id, name: picked.name }), maxEdge), app: name, title: name };
+      return { ...await captureSource({ id: picked.id, name: picked.name }, maxEdge), app: name, title: name };
     }
     const prefix = `window:${target.id}:`;
     const found = sources.find((s) => s.id.startsWith(prefix));
-    const picture = encode(await captureSource({ id: found?.id ?? `${prefix}0`, name: found?.name ?? target.app ?? "window" }), maxEdge);
+    const picture = await captureSource({ id: found?.id ?? `${prefix}0`, name: found?.name ?? target.app ?? "window" }, maxEdge);
     return found ? { ...picture, title: found.name } : picture;
   } catch (error) {
     throw permissionHint(error);

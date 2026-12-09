@@ -306,8 +306,9 @@ fn reply_in(response: &http::Response, id: u64) -> Result<Value> {
 
 /// An MCP session with T3 Code over Streamable HTTP.
 pub struct Client {
-    port: u16,
     token: String,
+    http: http::KeepAlive,
+    init_lock: Mutex<()>,
     session: Mutex<Option<String>>,
     next_id: AtomicU64,
 }
@@ -315,8 +316,9 @@ pub struct Client {
 impl Client {
     pub fn new(port: u16, token: &str) -> Client {
         Client {
-            port,
             token: token.to_string(),
+            http: http::KeepAlive::new(port),
+            init_lock: Mutex::new(()),
             session: Mutex::new(None),
             next_id: AtomicU64::new(1),
         }
@@ -336,15 +338,10 @@ impl Client {
         }
         // No Origin header: T3 refuses requests that carry one.
         let body = message.to_string();
-        let response = http::request(
-            "POST",
-            self.port,
-            "/mcp",
-            &headers,
-            Some(body.as_bytes()),
-            timeout,
-        )
-        .context("reaching T3 Code")?;
+        let response = self
+            .http
+            .request("POST", "/mcp", &headers, Some(body.as_bytes()), timeout)
+            .context("reaching T3 Code")?;
         if response.status == 401 || response.status == 403 {
             return Err(CallError::SignedOut);
         }
@@ -381,21 +378,34 @@ impl Client {
         Ok(())
     }
 
+    fn ensure_initialized(&self, stale_session: Option<&str>) -> Result<(), CallError> {
+        let _guard = self.init_lock.lock().unwrap();
+        let mut session = self.session.lock().unwrap();
+        if let Some(stale) = stale_session {
+            if session.as_deref() == Some(stale) {
+                *session = None;
+            }
+        }
+        if session.is_some() {
+            return Ok(());
+        }
+        drop(session);
+        self.initialize()
+    }
+
     /// Sends a request and returns its `result`. A session T3 forgot is
     /// started again once.
     fn request(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, CallError> {
-        if self.session.lock().unwrap().is_none() {
-            self.initialize()?;
-        }
+        self.ensure_initialized(None)?;
         for attempt in 0..2 {
+            let sent_session = self.session.lock().unwrap().clone();
             let id = self.next_id.fetch_add(1, Ordering::SeqCst);
             let response = self.post(
                 &json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}),
                 timeout,
             )?;
             if response.status == 404 && attempt == 0 {
-                *self.session.lock().unwrap() = None;
-                self.initialize()?;
+                self.ensure_initialized(sent_session.as_deref())?;
                 continue;
             }
             if response.status != 200 {
@@ -488,15 +498,16 @@ impl Client {
         if !url.starts_with('/') || url.starts_with("//") {
             return Err(anyhow!("T3 Code's upload address isn't on this computer").into());
         }
-        let response = http::request(
-            "POST",
-            self.port,
-            url,
-            &[("Content-Type", mime)],
-            Some(bytes),
-            Duration::from_secs(60),
-        )
-        .context("uploading to T3 Code")?;
+        let response = self
+            .http
+            .request(
+                "POST",
+                url,
+                &[("Content-Type", mime)],
+                Some(bytes),
+                Duration::from_secs(60),
+            )
+            .context("uploading to T3 Code")?;
         if !(200..300).contains(&response.status) {
             return Err(anyhow!(
                 "T3 Code refused the upload (HTTP {}): {}",
@@ -517,7 +528,7 @@ pub struct T3 {
     id: String,
     name: String,
     accepts: Vec<String>,
-    client: Client,
+    client: std::sync::Arc<Client>,
 }
 
 impl T3 {
@@ -832,13 +843,14 @@ fn usable_connection(paths: &Paths, app: &str) -> Option<Connection> {
 /// Apps OpenAgora is connected to as destinations, as short lines for
 /// Sunday's hook.
 pub fn connected_destinations(paths: &Paths) -> Vec<String> {
+    let catalog = crate::catalog::Catalog::embedded_shared().ok();
     connections::list(paths)
         .unwrap_or_default()
         .into_iter()
         .filter(Connection::usable)
         .map(|c| {
-            let name = crate::catalog::Catalog::embedded()
-                .ok()
+            let name = catalog
+                .as_ref()
                 .and_then(|catalog| {
                     catalog
                         .listings
@@ -896,7 +908,7 @@ fn connected(gateway: &Gateway, m: &Manifest, port: u16) -> Result<T3, String> {
         id: m.id.clone(),
         name: m.name.clone(),
         accepts,
-        client: Client::new(port, &connection.access_token),
+        client: gateway.t3_client(&m.id, port, &connection.access_token),
     })
 }
 
@@ -1044,17 +1056,43 @@ pub fn passthrough_tools(app: &str, name: &str, tools: &[Value]) -> Vec<Value> {
         .collect()
 }
 
-/// The tools of the app on `port`, through OpenAgora's grant, if it's
-/// connected and answering.
-pub fn app_tools(paths: &Paths, app: &str, port: u16) -> Option<Vec<Value>> {
-    let connection = usable_connection(paths, app)?;
-    match Client::new(port, &connection.access_token).list_tools() {
+/// The tools of the app on `port`, through a given T3 client.
+pub fn app_tools_with_client(paths: &Paths, app: &str, client: &Client) -> Option<Vec<Value>> {
+    match client.list_tools() {
         Ok(tools) => Some(tools),
         Err(CallError::SignedOut) => {
             let _ = connections::sign_out(paths, app);
             None
         }
         Err(_) => None,
+    }
+}
+
+/// The tools of the app on `port`, through OpenAgora's grant, if it's
+/// connected and answering.
+pub fn app_tools(paths: &Paths, app: &str, port: u16) -> Option<Vec<Value>> {
+    let connection = usable_connection(paths, app)?;
+    let client = Client::new(port, &connection.access_token);
+    app_tools_with_client(paths, app, &client)
+}
+
+/// Calls one of the app's own tools using an existing T3 client.
+pub fn call_app_tool_with_client(
+    paths: &Paths,
+    app: &str,
+    client: &Client,
+    tool: &str,
+    arguments: Value,
+) -> Result<Value> {
+    match client.call_raw(tool, arguments, Duration::from_secs(280)) {
+        Ok(result) => Ok(result),
+        Err(CallError::SignedOut) => {
+            let _ = connections::sign_out(paths, app);
+            bail!(
+                "{app} no longer accepts OpenAgora's sign-in: the user connects it again in OpenAgora's Settings → Coding agents"
+            )
+        }
+        Err(CallError::Failed(e)) => Err(e),
     }
 }
 
@@ -1068,20 +1106,8 @@ pub fn call_app_tool(
 ) -> Result<Value> {
     let connection = usable_connection(paths, app)
         .ok_or_else(|| anyhow!("OpenAgora isn't connected to {app} any more"))?;
-    match Client::new(port, &connection.access_token).call_raw(
-        tool,
-        arguments,
-        Duration::from_secs(280),
-    ) {
-        Ok(result) => Ok(result),
-        Err(CallError::SignedOut) => {
-            let _ = connections::sign_out(paths, app);
-            bail!(
-                "{app} no longer accepts OpenAgora's sign-in: the user connects it again in OpenAgora's Settings → Coding agents"
-            )
-        }
-        Err(CallError::Failed(e)) => Err(e),
-    }
+    let client = Client::new(port, &connection.access_token);
+    call_app_tool_with_client(paths, app, &client, tool, arguments)
 }
 
 #[cfg(test)]

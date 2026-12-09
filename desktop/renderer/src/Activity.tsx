@@ -1,8 +1,8 @@
 // Settings → Activity: the audit log. Every app action, capture, handoff,
 // read of a coding agent's sessions and change of permission, with who asked
 // and who said yes. It stays on this computer; the engine writes it.
-import { useMemo, useState } from "react";
-import { bridge } from "./api";
+import { memo, useMemo, useState } from "react";
+import { bridge, type AuditEntry } from "./api";
 import { useEngine } from "./ui";
 
 const WHO: Record<string, string> = {
@@ -36,8 +36,16 @@ const who = (client: string) => WHO[client] ?? client;
 const via = (where: string) => VIA[where] ?? `in ${where}`;
 const what = (action: string) => WHAT[action] ?? action.replace(/_/g, " ");
 
-export function ActivitySettings() {
-  const [entries, reload] = useEngine((b) => b.auditLog());
+export const ActivitySettings = memo(function ActivitySettings(props: {
+  initial?: AuditEntry[] | null;
+  ready?: boolean;
+  onUpdate?: (value: AuditEntry[]) => void;
+}) {
+  const [entries, reload] = useEngine((b) => b.auditLog(), {
+    initial: props.initial,
+    ready: props.ready,
+    onUpdate: props.onUpdate,
+  });
   const [client, setClient] = useState("all");
   const [query, setQuery] = useState("");
 
@@ -80,4 +88,4 @@ export function ActivitySettings() {
       </ul>
     </>
   );
-}
+});

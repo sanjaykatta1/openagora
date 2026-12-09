@@ -413,3 +413,116 @@ fn the_engine_service_starts_once_and_stops() {
     assert!(env.ok(&["daemon", "stop"]).contains("Stopped"));
     assert_eq!(env.ok(&["daemon", "status", "--json"]).trim(), "null");
 }
+
+#[test]
+fn desktop_capabilities_and_daemon_first_rpcs() {
+    let env = Env::new();
+    env.install_hermes_by_hand();
+    env.add_web_app("notes");
+    env.ok(&["daemon", "start", "--json"]);
+
+    // Legacy desktop hello without `capabilities: true` receives no capability push.
+    let mut legacy = Desktop::connect(&env);
+    assert!(legacy.unanswered().is_empty());
+    legacy.close();
+
+    // Capability-aware desktop hello immediately receives `daemon/capabilities`.
+    let mut desktop = Desktop::connect_with(&env, json!({"capabilities": true}), None);
+    let caps = desktop.next();
+    assert_eq!(caps["method"], "daemon/capabilities");
+    let methods: Vec<&str> = caps["params"]["methods"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    for expected in [
+        "catalog/list",
+        "sunday/status",
+        "settings/snapshot",
+        "audit/list",
+        "app/install",
+        "app/start",
+        "app/stop",
+        "app/logs",
+        "broker/state",
+        "background/status",
+    ] {
+        assert!(methods.contains(&expected), "missing capability {expected}");
+    }
+
+    // Install, start, logs, stop all run over daemon JSON-RPC with push events.
+    let installed = desktop.request("app/install", json!({"id": "notes"}));
+    assert_eq!(installed["result"]["ok"], true, "{installed}");
+
+    let started = desktop.request("app/start", json!({"id": "notes"}));
+    assert_eq!(started["result"]["ok"], true, "{started}");
+
+    let catalog = desktop.request("catalog/list", json!({}));
+    let notes = catalog["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == "notes")
+        .unwrap();
+    assert_eq!(notes["status"], "running");
+
+    let logs = desktop.request("app/logs", json!({"id": "notes", "lines": 20}));
+    assert_eq!(logs["result"]["ok"], true, "{logs}");
+
+    // Settings snapshot bundles Sunday, broker, coding agents, memory, background and audit.
+    let snapshot = desktop.request("settings/snapshot", json!({}));
+    let snap = &snapshot["result"];
+    assert!(snap["sunday"]["id"] == "hermes", "{snap}");
+    assert!(snap["broker"]["never"]["built_in"].is_array(), "{snap}");
+    assert!(snap["codingAgents"]["agents"].is_array(), "{snap}");
+    assert!(snap["background"]["keep_days"].as_u64().is_some(), "{snap}");
+    assert!(snap["audit"].is_array(), "{snap}");
+
+    // Never-list and background RPCs persist and emit push events.
+    let added = desktop.request(
+        "broker/never/add",
+        json!({"name": "Secret", "app": "SecretApp"}),
+    );
+    assert_eq!(added["result"]["ok"], true, "{added}");
+    let broker = desktop.request("broker/state", json!({}));
+    assert!(
+        broker["result"]["never"]["user"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["name"] == "Secret")
+    );
+    let removed = desktop.request("broker/never/remove", json!({"name": "Secret"}));
+    assert_eq!(removed["result"]["ok"], true, "{removed}");
+
+    let turned = desktop.request("background/turn", json!({"on": true}));
+    assert_eq!(turned["result"]["ok"], true, "{turned}");
+    let bg_status = desktop.request("background/status", json!({}));
+    assert_eq!(bg_status["result"]["on"], true);
+    let turned_off = desktop.request("background/turn", json!({"on": false}));
+    assert_eq!(turned_off["result"]["ok"], true, "{turned_off}");
+
+    let stopped = desktop.request("app/stop", json!({"id": "notes"}));
+    assert_eq!(stopped["result"]["ok"], true, "{stopped}");
+
+    let pushed_methods: Vec<String> = desktop
+        .unanswered()
+        .into_iter()
+        .filter_map(|m| m["method"].as_str().map(str::to_string))
+        .collect();
+    assert!(
+        pushed_methods.iter().any(|m| m == "catalog/changed"),
+        "{pushed_methods:?}"
+    );
+    assert!(
+        pushed_methods.iter().any(|m| m == "background/changed"),
+        "{pushed_methods:?}"
+    );
+
+    let audit = desktop.request("audit/list", json!({"limit": 10}));
+    assert!(!audit["result"].as_array().unwrap().is_empty());
+
+    desktop.close();
+    env.ok(&["daemon", "stop"]);
+}

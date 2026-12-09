@@ -17,7 +17,8 @@
 //!   says otherwise), and clear-all.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -146,6 +147,43 @@ pub fn update(paths: &Paths, change: impl FnOnce(&mut Settings)) -> Result<Setti
     Ok(settings)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DbIdentity {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(not(unix))]
+    created: Option<std::time::SystemTime>,
+}
+
+struct CachedDb {
+    path: PathBuf,
+    identity: DbIdentity,
+    conn: Arc<Mutex<Connection>>,
+}
+
+const MAX_CACHED_DBS: usize = 16;
+static HISTORY_DBS: Mutex<Vec<CachedDb>> = Mutex::new(Vec::new());
+
+fn db_identity(path: &Path) -> Option<DbIdentity> {
+    let meta = fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(DbIdentity {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        Some(DbIdentity {
+            created: meta.created().ok(),
+        })
+    }
+}
+
 fn ensure_dirs(paths: &Paths) -> Result<()> {
     let root = dir(paths);
     fs::create_dir_all(images(paths))
@@ -161,7 +199,7 @@ fn ensure_dirs(paths: &Paths) -> Result<()> {
     Ok(())
 }
 
-fn open(paths: &Paths) -> Result<Connection> {
+fn open_fresh(paths: &Paths) -> Result<(DbIdentity, Connection)> {
     ensure_dirs(paths)?;
     let path = database(paths);
     let db = Connection::open(&path).with_context(|| format!("opening {}", path.display()))?;
@@ -190,7 +228,49 @@ fn open(paths: &Paths) -> Result<Connection> {
            INSERT INTO captures_fts(captures_fts, rowid, app, title, text) VALUES ('delete', old.id, old.app, old.title, old.text);
          END;",
     )?;
-    Ok(db)
+    let identity = db_identity(&path).context("stat history database")?;
+    Ok((identity, db))
+}
+
+fn with_db<T>(paths: &Paths, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+    let path = database(paths);
+    let conn = {
+        let current = db_identity(&path);
+        let cached = {
+            let mut list = HISTORY_DBS.lock().unwrap();
+            list.iter().position(|e| e.path == path).and_then(|idx| {
+                if current.as_ref() == Some(&list[idx].identity) {
+                    let entry = list.remove(idx);
+                    let conn = Arc::clone(&entry.conn);
+                    list.push(entry);
+                    Some(conn)
+                } else {
+                    list.remove(idx);
+                    None
+                }
+            })
+        };
+        match cached {
+            Some(conn) => conn,
+            None => {
+                let (identity, fresh) = open_fresh(paths)?;
+                let conn = Arc::new(Mutex::new(fresh));
+                let mut list = HISTORY_DBS.lock().unwrap();
+                list.retain(|e| e.path != path);
+                if list.len() >= MAX_CACHED_DBS {
+                    list.remove(0);
+                }
+                list.push(CachedDb {
+                    path,
+                    identity,
+                    conn: Arc::clone(&conn),
+                });
+                conn
+            }
+        }
+    };
+    let db = conn.lock().unwrap();
+    f(&db)
 }
 
 /// Something background mode keeps.
@@ -250,7 +330,7 @@ pub struct Status {
 }
 
 pub fn add(paths: &Paths, new: New) -> Result<String> {
-    let db = open(paths)?;
+    ensure_dirs(paths)?;
     let mut image_name = None;
     let mut image_type = None;
     if let Some((bytes, mime)) = &new.image {
@@ -265,11 +345,22 @@ pub fn add(paths: &Paths, new: New) -> Result<String> {
         image_name = Some(name);
         image_type = Some(mime.clone());
     }
-    db.execute(
-        "INSERT INTO captures (at, app, key, title, text, image, image_type) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        params![new.at as i64, new.app, new.key, new.title, new.text, image_name, image_type],
-    )?;
-    Ok(format!("h-{}", db.last_insert_rowid()))
+    let id = with_db(paths, |db| {
+        db.execute(
+            "INSERT INTO captures (at, app, key, title, text, image, image_type) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                new.at as i64,
+                new.app,
+                new.key,
+                new.title,
+                new.text,
+                image_name,
+                image_type
+            ],
+        )?;
+        Ok(db.last_insert_rowid())
+    })?;
+    Ok(format!("h-{id}"))
 }
 
 fn row_id(id: &str) -> Option<i64> {
@@ -283,25 +374,26 @@ pub fn get(paths: &Paths, id: &str) -> Result<Option<Capture>> {
     if !database(paths).exists() {
         return Ok(None);
     }
-    let db = open(paths)?;
-    Ok(db
-        .query_row(
-            "SELECT id, at, app, key, title, text, image, image_type FROM captures WHERE id = ?1",
-            params![row],
-            |r| {
-                Ok(Capture {
-                    id: format!("h-{}", r.get::<_, i64>(0)?),
-                    at: r.get::<_, i64>(1)? as u64,
-                    app: r.get(2)?,
-                    key: r.get(3)?,
-                    title: r.get(4)?,
-                    text: r.get(5)?,
-                    image: r.get(6)?,
-                    image_type: r.get(7)?,
-                })
-            },
-        )
-        .optional()?)
+    with_db(paths, |db| {
+        Ok(db
+            .query_row(
+                "SELECT id, at, app, key, title, text, image, image_type FROM captures WHERE id = ?1",
+                params![row],
+                |r| {
+                    Ok(Capture {
+                        id: format!("h-{}", r.get::<_, i64>(0)?),
+                        at: r.get::<_, i64>(1)? as u64,
+                        app: r.get(2)?,
+                        key: r.get(3)?,
+                        title: r.get(4)?,
+                        text: r.get(5)?,
+                        image: r.get(6)?,
+                        image_type: r.get(7)?,
+                    })
+                },
+            )
+            .optional()?)
+    })
 }
 
 /// A capture's picture.
@@ -334,7 +426,6 @@ pub fn search(
     if !database(paths).exists() {
         return Ok(Vec::new());
     }
-    let db = open(paths)?;
     let since = since.unwrap_or(0) as i64;
     let app = app.map(|a| a.trim().to_lowercase()).unwrap_or_default();
     let limit = limit.clamp(1, 200) as i64;
@@ -349,32 +440,34 @@ pub fn search(
             image: r.get::<_, Option<String>>(6)?.is_some(),
         })
     };
-    let hits = match fts_query(query) {
-        Some(q) => {
-            let mut statement = db.prepare(
-                "SELECT c.id, c.at, c.app, c.key, c.title,
-                        snippet(captures_fts, 2, '[', ']', '…', 16), c.image
-                 FROM captures_fts JOIN captures c ON c.id = captures_fts.rowid
-                 WHERE captures_fts MATCH ?1 AND c.at >= ?2
-                   AND (?3 = '' OR lower(c.app) = ?3 OR lower(c.key) = ?3)
-                 ORDER BY c.at DESC LIMIT ?4",
-            )?;
-            statement
-                .query_map(params![q, since, app, limit], map)?
-                .collect::<rusqlite::Result<Vec<_>>>()?
-        }
-        None => {
-            let mut statement = db.prepare(
-                "SELECT id, at, app, key, title, substr(text, 1, 200), image FROM captures
-                 WHERE at >= ?1 AND (?2 = '' OR lower(app) = ?2 OR lower(key) = ?2)
-                 ORDER BY at DESC LIMIT ?3",
-            )?;
-            statement
-                .query_map(params![since, app, limit], map)?
-                .collect::<rusqlite::Result<Vec<_>>>()?
-        }
-    };
-    Ok(hits)
+    with_db(paths, |db| {
+        let hits = match fts_query(query) {
+            Some(q) => {
+                let mut statement = db.prepare(
+                    "SELECT c.id, c.at, c.app, c.key, c.title,
+                            snippet(captures_fts, 2, '[', ']', '…', 16), c.image
+                     FROM captures_fts JOIN captures c ON c.id = captures_fts.rowid
+                     WHERE captures_fts MATCH ?1 AND c.at >= ?2
+                       AND (?3 = '' OR lower(c.app) = ?3 OR lower(c.key) = ?3)
+                     ORDER BY c.at DESC LIMIT ?4",
+                )?;
+                statement
+                    .query_map(params![q, since, app, limit], map)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+            }
+            None => {
+                let mut statement = db.prepare(
+                    "SELECT id, at, app, key, title, substr(text, 1, 200), image FROM captures
+                     WHERE at >= ?1 AND (?2 = '' OR lower(app) = ?2 OR lower(key) = ?2)
+                     ORDER BY at DESC LIMIT ?3",
+                )?;
+                statement
+                    .query_map(params![since, app, limit], map)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+            }
+        };
+        Ok(hits)
+    })
 }
 
 /// Removes captures older than the user keeps them.
@@ -392,7 +485,10 @@ pub fn clear(paths: &Paths) -> Result<usize> {
         return Ok(0);
     }
     let removed = remove_where(paths, "?1 = ?1", 0)?;
-    open(paths)?.execute_batch("VACUUM;")?;
+    with_db(paths, |db| {
+        db.execute_batch("VACUUM;")?;
+        Ok(())
+    })?;
     // Pictures nothing refers to any more (a capture cut short).
     if let Ok(entries) = fs::read_dir(images(paths)) {
         for entry in entries.flatten() {
@@ -403,15 +499,17 @@ pub fn clear(paths: &Paths) -> Result<usize> {
 }
 
 fn remove_where(paths: &Paths, condition: &str, value: i64) -> Result<usize> {
-    let db = open(paths)?;
-    let names: Vec<Option<String>> = db
-        .prepare(&format!("SELECT image FROM captures WHERE {condition}"))?
-        .query_map(params![value], |r| r.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
-    let removed = db.execute(
-        &format!("DELETE FROM captures WHERE {condition}"),
-        params![value],
-    )?;
+    let (names, removed) = with_db(paths, |db| {
+        let names: Vec<Option<String>> = db
+            .prepare(&format!("SELECT image FROM captures WHERE {condition}"))?
+            .query_map(params![value], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let removed = db.execute(
+            &format!("DELETE FROM captures WHERE {condition}"),
+            params![value],
+        )?;
+        Ok((names, removed))
+    })?;
     for name in names.into_iter().flatten() {
         let _ = fs::remove_file(images(paths).join(name));
     }
@@ -430,11 +528,11 @@ pub fn status(paths: &Paths) -> Result<Status> {
         newest: None,
     };
     if database(paths).exists() {
-        let db = open(paths)?;
-        let (count, oldest, newest): (i64, Option<i64>, Option<i64>) =
-            db.query_row("SELECT count(*), min(at), max(at) FROM captures", [], |r| {
+        let (count, oldest, newest): (i64, Option<i64>, Option<i64>) = with_db(paths, |db| {
+            Ok(db.query_row("SELECT count(*), min(at), max(at) FROM captures", [], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-            })?;
+            })?)
+        })?;
         status.captures = count as u64;
         status.oldest = oldest.map(|v| v as u64);
         status.newest = newest.map(|v| v as u64);
@@ -476,6 +574,8 @@ pub struct Background {
     last: Option<Last>,
     /// What OpenAgora's window was last told.
     told: Option<Value>,
+    /// Last `(now, keep_days)` when `prune` ran.
+    last_prune: Option<(u64, u32)>,
 }
 
 #[derive(Debug)]
@@ -546,7 +646,19 @@ impl Gateway {
         if !settings.on {
             return Ok(());
         }
-        prune(&self.paths, now, settings.keep_days)?;
+        let should_prune = {
+            let background = self.background.lock().unwrap();
+            match background.last_prune {
+                None => true,
+                Some((last_at, last_keep)) => {
+                    last_keep != settings.keep_days || now.saturating_sub(last_at) >= 60
+                }
+            }
+        };
+        if should_prune {
+            prune(&self.paths, now, settings.keep_days)?;
+            self.background.lock().unwrap().last_prune = Some((now, settings.keep_days));
+        }
         if settings.paused(now) {
             return Ok(());
         }
@@ -702,6 +814,9 @@ impl Gateway {
         name: &str,
         arguments: &Value,
     ) -> Option<ToolResult> {
+        if client.id != SUNDAY {
+            return None;
+        }
         Some(match name {
             "history_search" => self.history_search(client, arguments),
             "history_get" => self.history_get(client, arguments["id"].as_str().unwrap_or_default()),

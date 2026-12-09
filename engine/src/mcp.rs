@@ -48,7 +48,8 @@ impl ToolResult {
 /// What the gateway provides to each connected client.
 pub trait Handler: Send + Sync {
     fn tools(&self, client: &Client) -> Vec<Value>;
-    fn call(&self, client: &Client, name: &str, arguments: &Value) -> ToolResult;
+    /// Runs `name` for `client`, or returns `None` if `name` is unknown to `client`.
+    fn call(&self, client: &Client, name: &str, arguments: &Value) -> Option<ToolResult>;
 }
 
 /// One connected MCP client, e.g. Sunday or a coding agent.
@@ -109,13 +110,25 @@ pub fn serve(reader: impl BufRead, client: Arc<Client>, handler: Arc<dyn Handler
         match client.peer.classify(message) {
             Incoming::Request { id, method, params } => {
                 match method.as_str() {
-                    // A tool call may take minutes (an install) and may need to
-                    // ask the user, so it must not block reading replies.
-                    "tools/call" => {
+                    // Tool calls and tools/list may block (installs, user
+                    // prompts, or querying connected apps), so neither may
+                    // stall reading incoming replies.
+                    "tools/call" | "tools/list" => {
                         let client = Arc::clone(&client);
                         let handler = Arc::clone(&handler);
-                        std::thread::spawn(move || {
-                            call_tool(&client, handler.as_ref(), &id, &params)
+                        std::thread::spawn(move || match method.as_str() {
+                            "tools/call" => {
+                                call_tool(&client, handler.as_ref(), &id, &params);
+                            }
+                            "tools/list" => {
+                                let sent = client
+                                    .peer
+                                    .respond(&id, json!({"tools": handler.tools(&client)}));
+                                if let Err(e) = sent {
+                                    eprintln!("openagora: replying to tools/list: {e:#}");
+                                }
+                            }
+                            _ => unreachable!(),
                         });
                     }
                     _ => handle(&client, handler.as_ref(), &id, &method, &params),
@@ -172,24 +185,17 @@ fn call_tool(client: &Client, handler: &dyn Handler, id: &Value, params: &Value)
         return;
     };
     let arguments = params.get("arguments").cloned().unwrap_or(json!({}));
-    let known = handler
-        .tools(client)
-        .iter()
-        .any(|tool| tool["name"] == name);
-    if !known {
-        let _ = client
-            .peer
-            .respond_error(id, INVALID_PARAMS, &format!("unknown tool {name}"));
-        return;
-    }
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         handler.call(client, name, &arguments)
     }));
     let sent = match result {
-        Ok(result) => client.peer.respond(
+        Ok(Some(result)) => client.peer.respond(
             id,
             json!({"content": result.content, "isError": result.is_error}),
         ),
+        Ok(None) => client
+            .peer
+            .respond_error(id, INVALID_PARAMS, &format!("unknown tool {name}")),
         Err(_) => client
             .peer
             .respond_error(id, INTERNAL_ERROR, "the tool failed unexpectedly"),
@@ -221,8 +227,10 @@ mod tests {
         fn tools(&self, _: &Client) -> Vec<Value> {
             vec![json!({"name": "echo", "inputSchema": {"type": "object"}})]
         }
-        fn call(&self, _: &Client, _: &str, arguments: &Value) -> ToolResult {
-            ToolResult::text(arguments["text"].as_str().unwrap_or_default())
+        fn call(&self, _: &Client, name: &str, arguments: &Value) -> Option<ToolResult> {
+            (name == "echo").then(|| {
+                ToolResult::text(arguments["text"].as_str().unwrap_or_default())
+            })
         }
     }
 

@@ -276,6 +276,15 @@ export interface TabEvent {
   description?: string;
 }
 
+export interface SettingsSnapshot {
+  sunday: SundayStatus | null;
+  broker: BrokerState;
+  codingAgents: CodingAgentsState;
+  memory: MemoryState | null;
+  background: BackgroundStatus;
+  audit: AuditEntry[];
+}
+
 export interface Bridge {
   platform: string;
   launchAgent(id: string, action: string): Promise<void>;
@@ -338,6 +347,12 @@ export interface Bridge {
   };
   /** The newest entries of the audit log, oldest first. */
   auditLog(): Promise<AuditEntry[]>;
+  settingsSnapshot?(): Promise<SettingsSnapshot | null>;
+  daemonPush?(): Promise<boolean>;
+  onCatalogChanged?(callback: () => void): () => void;
+  onSundayChanged?(callback: () => void): () => void;
+  onBackgroundChanged?(callback: () => void): () => void;
+  onDaemonCapabilities?(callback: (push: boolean) => void): () => void;
   background: {
     indicator(): Promise<BackgroundState>;
     status(): Promise<BackgroundStatus>;

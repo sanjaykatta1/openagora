@@ -3,14 +3,17 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use serde_json::{Value, json};
 
+use crate::catalog::Catalog;
 use crate::github;
-use crate::manifest::{Arch, Health, Manifest, Os, Port, Role, Shell};
+use crate::manifest::{Arch, Health, Manifest, McpAuth, Os, Port, Role, Shell};
 use crate::paths::{self, Paths};
 use crate::process;
 use crate::state::{self, Installed, Running, StickyPort};
@@ -51,8 +54,12 @@ pub enum Status {
 
 impl Engine {
     pub fn new() -> Result<Engine> {
+        Self::with_paths(Paths::from_env()?)
+    }
+
+    pub fn with_paths(paths: Paths) -> Result<Engine> {
         Ok(Engine {
-            paths: Paths::from_env()?,
+            paths,
             os: Os::current().context("this operating system is not supported")?,
             arch: Arch::current(),
         })
@@ -72,6 +79,14 @@ impl Engine {
     }
 
     pub fn install(&self, m: &Manifest) -> Result<Installed> {
+        self.install_with_progress(m, None)
+    }
+
+    pub fn install_with_progress(
+        &self,
+        m: &Manifest,
+        on_line: Option<&(dyn Fn(&str) + Send + Sync)>,
+    ) -> Result<Installed> {
         if !m.platforms.contains(&self.os) {
             bail!("{} is not available on {}", m.name, self.os);
         }
@@ -99,7 +114,7 @@ impl Engine {
         }
         fs::create_dir_all(&app_dir).with_context(|| format!("creating {}", app_dir.display()))?;
         let tmp = self.paths.tmp().join(&m.id);
-        let result = self.run_install_steps(m, &app_dir, &tmp);
+        let result = self.run_install_steps(m, &app_dir, &tmp, on_line);
         let _ = fs::remove_dir_all(&tmp);
         match result {
             Ok(assets) => {
@@ -120,7 +135,13 @@ impl Engine {
         }
     }
 
-    fn run_install_steps(&self, m: &Manifest, app_dir: &Path, tmp: &Path) -> Result<Vec<String>> {
+    fn run_install_steps(
+        &self,
+        m: &Manifest,
+        app_dir: &Path,
+        tmp: &Path,
+        on_line: Option<&(dyn Fn(&str) + Send + Sync)>,
+    ) -> Result<Vec<String>> {
         let mut assets = Vec::new();
         for step in m.steps_for(self.os) {
             let mut vars = vars(&[("app_dir", app_dir)]);
@@ -134,17 +155,23 @@ impl Engine {
                 let asset = github::pick(&release, pattern)?;
                 fs::create_dir_all(tmp)?;
                 let dest = tmp.join(&asset.name);
-                println!("downloading {} ({})", asset.name, release.tag);
+                let msg = format!("downloading {} ({})", asset.name, release.tag);
+                if let Some(cb) = on_line {
+                    cb(&msg);
+                } else {
+                    println!("{msg}");
+                }
                 github::download(asset, &dest)?;
                 assets.push(format!("{}@{}", asset.name, release.tag));
                 vars.insert("download", dest.display().to_string());
             }
             let script = fill(&step.run, &vars);
-            run_shell(
+            run_shell_with(
                 step.shell,
                 &script,
                 app_dir,
                 vars.get("download").map(String::as_str),
+                on_line,
             )?;
         }
         let provides = m
@@ -188,6 +215,14 @@ impl Engine {
 
     /// Runs the app's own update command.
     pub fn update(&self, m: &Manifest) -> Result<()> {
+        self.update_with_progress(m, None)
+    }
+
+    pub fn update_with_progress(
+        &self,
+        m: &Manifest,
+        on_line: Option<&(dyn Fn(&str) + Send + Sync)>,
+    ) -> Result<()> {
         if self.installed(&m.id)?.is_none() {
             bail!("{} is not installed", m.name);
         }
@@ -196,11 +231,12 @@ impl Engine {
         };
         let app_dir = self.paths.app_dir(&m.id);
         fs::create_dir_all(&app_dir).with_context(|| format!("creating {}", app_dir.display()))?;
-        run_shell(
+        run_shell_with(
             self.shell(),
             &fill(&cmd.run, &vars(&[("app_dir", &app_dir)])),
             &app_dir,
             None,
+            on_line,
         )?;
         if m.role == Role::Agent {
             sunday::refresh_version(self, m)?;
@@ -213,6 +249,14 @@ impl Engine {
     /// the personal agent deletes its OpenAgora profile and nothing else.
     /// Returns a note for the user when something was deliberately kept.
     pub fn uninstall(&self, m: &Manifest) -> Result<Option<String>> {
+        self.uninstall_with_progress(m, None)
+    }
+
+    pub fn uninstall_with_progress(
+        &self,
+        m: &Manifest,
+        on_line: Option<&(dyn Fn(&str) + Send + Sync)>,
+    ) -> Result<Option<String>> {
         let Some(installed) = self.installed(&m.id)? else {
             bail!("{} is not installed", m.name);
         };
@@ -229,11 +273,12 @@ impl Engine {
                 m.name
             ));
         } else if let Some(cmd) = &m.uninstall {
-            run_shell(
+            run_shell_with(
                 self.shell(),
                 &fill(&cmd.run, &vars(&[("app_dir", &app_dir)])),
                 &app_dir,
                 None,
+                on_line,
             )?;
         }
         if app_dir.exists() {
@@ -455,7 +500,23 @@ pub fn fill(text: &str, vars: &BTreeMap<&'static str, String>) -> String {
     })
 }
 
-fn run_shell(shell: Shell, script: &str, cwd: &Path, download: Option<&str>) -> Result<()> {
+fn pump_lines(
+    pipe: Option<impl std::io::Read + Send>,
+    on_line: &(dyn Fn(&str) + Send + Sync),
+) {
+    let Some(pipe) = pipe else { return };
+    for line in BufReader::new(pipe).lines().map_while(Result::ok) {
+        on_line(&line);
+    }
+}
+
+fn run_shell_with(
+    shell: Shell,
+    script: &str,
+    cwd: &Path,
+    download: Option<&str>,
+    on_line: Option<&(dyn Fn(&str) + Send + Sync)>,
+) -> Result<()> {
     let mut cmd = match shell {
         Shell::Sh => {
             let mut c = Command::new("sh");
@@ -479,16 +540,117 @@ fn run_shell(shell: Shell, script: &str, cwd: &Path, download: Option<&str>) -> 
     if let Some(download) = download {
         cmd.env("OPENAGORA_DOWNLOAD", download);
     }
-    let status = cmd
-        .current_dir(cwd)
+    cmd.current_dir(cwd)
         .env("OPENAGORA_APP_DIR", cwd)
-        .env("PATH", search_path())
-        .status()
-        .with_context(|| format!("running {script}"))?;
+        .env("PATH", search_path());
+
+    let status = if let Some(cb) = on_line {
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = cmd.spawn().with_context(|| format!("running {script}"))?;
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        std::thread::scope(|scope| {
+            let out_h = scope.spawn(|| pump_lines(stdout, cb));
+            let err_h = scope.spawn(|| pump_lines(stderr, cb));
+            let status = child.wait().with_context(|| format!("running {script}"))?;
+            let _ = out_h.join();
+            let _ = err_h.join();
+            Ok::<_, anyhow::Error>(status)
+        })?
+    } else {
+        cmd.status().with_context(|| format!("running {script}"))?
+    };
     if !status.success() {
         bail!("command failed ({status}): {script}");
     }
     Ok(())
+}
+
+pub fn listing_json(engine: &Engine, m: &Manifest) -> Result<Value> {
+    let os = engine.os;
+    let available = m.platforms.contains(&os);
+    let steps: Vec<Value> = m
+        .steps_for(os)
+        .map(|step| {
+            let download = step.download.as_ref().map(|d| {
+                json!({
+                    "github": d.github,
+                    "asset": engine.arch.and_then(|a| d.asset.for_arch(a)),
+                })
+            });
+            json!({ "download": download, "run": step.run })
+        })
+        .collect();
+    let permissions: Vec<Value> = m
+        .agent
+        .iter()
+        .flat_map(|a| &a.permissions)
+        .map(|p| {
+            json!({
+                "id": p.id,
+                "description": p.description,
+                "default": format!("{:?}", p.default).to_lowercase(),
+            })
+        })
+        .collect();
+    let destination = m.destination.as_ref().map(|d| {
+        json!({"accepts": d.accepts, "deliver": d.deliver.as_str(), "adapter": d.adapter, "folder": d.folder, "url": d.url})
+    });
+    let mcp_auth = m.agent.as_ref().map(|a| match a.mcp.auth {
+        McpAuth::Oauth => "oauth",
+        McpAuth::None => "none",
+    });
+    let record = engine.installed(&m.id)?;
+    let installed = record.is_some();
+    let (status, pid, url, port) = match engine.status(&m.id)? {
+        Status::Running(r) => ("running", Some(r.pid), r.url, r.port),
+        Status::Stopped if installed => ("stopped", None, None, None),
+        Status::Stopped => ("not-installed", None, None, None),
+    };
+    // The app's plain address. `url` can differ: a one-time sign-in link the
+    // app printed at startup, which only works for the first visit.
+    let home_url = match (&m.ui.url, port) {
+        (Some(template), Some(port)) => Some(template.replace("{port}", &port.to_string())),
+        _ => None,
+    };
+    Ok(json!({
+        "id": m.id,
+        "name": m.name,
+        "summary": m.summary,
+        "category": m.category,
+        "homepage": m.homepage,
+        "source": m.source,
+        "license": m.license,
+        "platforms": m.platforms.iter().map(|o| o.to_string()).collect::<Vec<_>>(),
+        "available": available,
+        "role": format!("{:?}", m.role).to_lowercase(),
+        "profile": m.profile,
+        "ui": format!("{:?}", m.ui.kind).to_lowercase(),
+        "steps": steps,
+        "setup_notes": m.install.notes.as_ref().and_then(|notes| notes.for_os(os)),
+        "permissions": permissions,
+        "destination": destination,
+        "mcp_auth": mcp_auth,
+        "installed": installed,
+        "adopted": record.as_ref().is_some_and(|i| i.adopted),
+        "present": engine.present(m),
+        "can_open_window": m.ui.show_args.is_some(),
+        "status": status,
+        "pid": pid,
+        "url": url,
+        "home_url": home_url,
+    }))
+}
+
+pub fn catalog_json(engine: &Engine, catalog: &Catalog, query: Option<&str>) -> Result<Vec<Value>> {
+    let listings = match query {
+        Some(q) => catalog.search(q),
+        None => catalog.listings.values().collect(),
+    };
+    listings
+        .iter()
+        .map(|l| listing_json(engine, &l.manifest))
+        .collect()
 }
 
 /// PATH plus ~/.local/bin: official installers often put commands there
@@ -537,14 +699,22 @@ pub fn resolve(target: &str) -> Option<PathBuf> {
 /// only what was written since `from`. Anything not on 127.0.0.1/localhost is
 /// ignored, so an app can't point its tab at another site.
 fn wait_for_logged_url(log: &Path, from: u64, marker: &str, timeout: Duration) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+
     let deadline = std::time::Instant::now() + timeout;
     loop {
-        if let Some(url) = fs::read(log).ok().and_then(|bytes| {
-            let start = usize::try_from(from).ok()?.min(bytes.len());
-            let text = String::from_utf8_lossy(&bytes[start..]).into_owned();
-            logged_url(&text, marker)
-        }) {
-            return Some(url);
+        if let Ok(mut file) = fs::File::open(log)
+            && let Ok(meta) = file.metadata()
+            && meta.len() > from
+            && file.seek(SeekFrom::Start(from)).is_ok()
+        {
+            let mut bytes = Vec::with_capacity((meta.len() - from) as usize);
+            if file.read_to_end(&mut bytes).is_ok() {
+                let text = String::from_utf8_lossy(&bytes);
+                if let Some(url) = logged_url(&text, marker) {
+                    return Some(url);
+                }
+            }
         }
         if std::time::Instant::now() >= deadline {
             return None;
@@ -564,14 +734,63 @@ pub fn logged_url(text: &str, marker: &str) -> Option<String> {
 }
 
 pub fn tail(path: &Path, lines: usize) -> Result<String> {
-    let text = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-    let all: Vec<&str> = text.lines().collect();
-    Ok(all[all.len().saturating_sub(lines)..].join("\n"))
+    use std::io::{Read, Seek, SeekFrom};
+
+    const CHUNK: usize = 8192;
+    let mut file = fs::File::open(path).with_context(|| format!("reading {}", path.display()))?;
+    let mut pos = file.metadata()?.len();
+    if lines == 0 || pos == 0 {
+        return Ok(String::new());
+    }
+
+    let mut out_reversed: Vec<String> = Vec::with_capacity(lines.min(1024));
+    let mut carry: Vec<u8> = Vec::new();
+    let mut at_eof = true;
+
+    while pos > 0 && out_reversed.len() < lines {
+        let read_len = (pos as usize).min(CHUNK);
+        pos -= read_len as u64;
+        file.seek(SeekFrom::Start(pos))?;
+        let mut buf = vec![0u8; read_len];
+        file.read_exact(&mut buf)?;
+        buf.extend_from_slice(&carry);
+
+        if at_eof {
+            at_eof = false;
+            if buf.ends_with(b"\n") {
+                buf.pop();
+                if buf.ends_with(b"\r") {
+                    buf.pop();
+                }
+            }
+        }
+
+        let mut end = buf.len();
+        while out_reversed.len() < lines {
+            let Some(nl) = buf[..end].iter().rposition(|&b| b == b'\n') else {
+                break;
+            };
+            let slice = buf[nl + 1..end].strip_suffix(b"\r").unwrap_or(&buf[nl + 1..end]);
+            out_reversed.push(String::from_utf8_lossy(slice).into_owned());
+            end = nl;
+        }
+        carry = buf[..end].to_vec();
+    }
+
+    if out_reversed.len() < lines && !(at_eof && carry.is_empty()) {
+        if pos == 0 {
+            let slice = carry.strip_suffix(b"\r").unwrap_or(&carry);
+            out_reversed.push(String::from_utf8_lossy(slice).into_owned());
+        }
+    }
+
+    out_reversed.reverse();
+    Ok(out_reversed.join("\n"))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::logged_url;
+    use super::{logged_url, tail};
 
     #[test]
     fn finds_local_urls_after_the_marker_only() {
@@ -591,5 +810,28 @@ mod tests {
             logged_url(mixed, "Pairing URL: ").as_deref(),
             Some("http://localhost:9/a")
         );
+    }
+
+    #[test]
+    fn tail_matches_last_lines_across_chunks() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("app.log");
+        let many: String = (0..1200)
+            .map(|i| format!("line-{i:04}-padding-0123456789abcdef\r\n"))
+            .collect();
+        std::fs::write(&file, &many).unwrap();
+        assert_eq!(
+            tail(&file, 3).unwrap(),
+            "line-1197-padding-0123456789abcdef\nline-1198-padding-0123456789abcdef\nline-1199-padding-0123456789abcdef"
+        );
+        assert_eq!(tail(&file, 0).unwrap(), "");
+
+        let blank_end = dir.path().join("blank.log");
+        std::fs::write(&blank_end, "a\n\n").unwrap();
+        assert_eq!(tail(&blank_end, 2).unwrap(), "a\n");
+
+        let empty = dir.path().join("empty.log");
+        std::fs::write(&empty, "").unwrap();
+        assert_eq!(tail(&empty, 10).unwrap(), "");
     }
 }

@@ -3,9 +3,10 @@
 //! for a capture, and before each of Sunday's replies. Nothing is tracked in
 //! the background and nothing here is written to disk.
 //!
-//! - macOS: the on-screen window list, front to back, from a small JavaScript
-//!   for Automation script run with `osascript`. App names need no permission;
-//!   window titles need Screen Recording permission, which capture needs too.
+//! - macOS: the on-screen window list, front to back, from CoreGraphics
+//!   (`CGWindowListCopyWindowInfo`) and AppKit (`NSRunningApplication`). App
+//!   names need no permission; window titles need Screen Recording permission,
+//!   which capture needs too.
 //! - Windows: the foreground window, then the other top-level windows in
 //!   z-order, from the Windows API.
 //! - Linux on X11: the window manager's `_NET_ACTIVE_WINDOW` and
@@ -102,66 +103,374 @@ fn file_name(path: &str) -> Option<String> {
 
 #[cfg(target_os = "macos")]
 mod os {
-    use std::process::Command;
-    use std::time::Duration;
+    use std::collections::HashMap;
+    use std::ffi::{CStr, c_char, c_void};
+    use std::sync::{Mutex, OnceLock};
 
-    use super::Window;
+    use super::{MAX_WINDOWS, Window};
 
-    /// Lists layer-0 (normal) on-screen windows, front to back, with each
-    /// owner's name, bundle id and executable from NSRunningApplication.
-    const SCRIPT: &str = r#"
-ObjC.import('AppKit');
-ObjC.import('CoreGraphics');
-function text(value) {
-  try { var s = ObjC.unwrap(value); return typeof s === 'string' ? s : ''; } catch (e) { return ''; }
-}
-function run() {
-  // kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID
-  var list = ObjC.deepUnwrap(ObjC.castRefToObject($.CGWindowListCopyWindowInfo(17, 0))) || [];
-  var apps = {};
-  var out = [];
-  for (var i = 0; i < list.length && out.length < 16; i++) {
-    var w = list[i];
-    if (w.kCGWindowLayer !== 0) continue;
-    if (w.kCGWindowAlpha !== undefined && w.kCGWindowAlpha <= 0) continue;
-    var b = w.kCGWindowBounds || {};
-    if ((b.Width || 0) < 40 || (b.Height || 0) < 40) continue;
-    var pid = w.kCGWindowOwnerPID;
-    if (!(pid in apps)) {
-      var app = $.NSRunningApplication.runningApplicationWithProcessIdentifier(pid);
-      apps[pid] = app.isNil() ? {} : {
-        name: text(app.localizedName),
-        key: text(app.bundleIdentifier),
-        exe: app.executableURL.isNil() ? '' : text(app.executableURL.path)
-      };
+    type CFTypeRef = *const c_void;
+    type CFArrayRef = *const c_void;
+    type CFDictionaryRef = *const c_void;
+    type CFStringRef = *const c_void;
+    type CFNumberRef = *const c_void;
+    type CFIndex = isize;
+    type Boolean = u8;
+
+    const K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY: u32 = 1;
+    const K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS: u32 = 1 << 4;
+    const K_CG_NULL_WINDOW_ID: u32 = 0;
+    const K_CF_NUMBER_SINT64_TYPE: i32 = 4;
+    const K_CF_NUMBER_FLOAT64_TYPE: i32 = 6;
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct CGPoint {
+        x: f64,
+        y: f64,
     }
-    var a = apps[pid];
-    var owner = w.kCGWindowOwnerName || '';
-    out.push({
-      id: w.kCGWindowNumber,
-      pid: pid,
-      app: a.name || owner,
-      key: a.key || owner,
-      title: typeof w.kCGWindowName === 'string' ? w.kCGWindowName : null,
-      exe: a.exe || null
-    });
-  }
-  return JSON.stringify(out);
-}
-"#;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct CGSize {
+        width: f64,
+        height: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct CGRect {
+        origin: CGPoint,
+        size: CGSize,
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFRelease(cf: CFTypeRef);
+        fn CFArrayGetCount(the_array: CFArrayRef) -> CFIndex;
+        fn CFArrayGetValueAtIndex(the_array: CFArrayRef, idx: CFIndex) -> *const c_void;
+        fn CFDictionaryGetValue(the_dict: CFDictionaryRef, key: *const c_void) -> *const c_void;
+        fn CFGetTypeID(cf: CFTypeRef) -> usize;
+        fn CFStringGetTypeID() -> usize;
+        fn CFNumberGetTypeID() -> usize;
+        fn CFDictionaryGetTypeID() -> usize;
+        fn CFStringGetCStringPtr(the_string: CFStringRef, encoding: u32) -> *const c_char;
+        fn CFStringGetCString(
+            the_string: CFStringRef,
+            buffer: *mut c_char,
+            buffer_size: CFIndex,
+            encoding: u32,
+        ) -> Boolean;
+        fn CFStringGetLength(the_string: CFStringRef) -> CFIndex;
+        fn CFStringGetMaximumSizeForEncoding(length: CFIndex, encoding: u32) -> CFIndex;
+        fn CFNumberGetValue(number: CFNumberRef, the_type: i32, value_ptr: *mut c_void)
+        -> Boolean;
+    }
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        static kCGWindowLayer: CFStringRef;
+        static kCGWindowAlpha: CFStringRef;
+        static kCGWindowBounds: CFStringRef;
+        static kCGWindowOwnerPID: CFStringRef;
+        static kCGWindowOwnerName: CFStringRef;
+        static kCGWindowNumber: CFStringRef;
+        static kCGWindowName: CFStringRef;
+
+        fn CGWindowListCopyWindowInfo(option: u32, relative_to_window: u32) -> CFArrayRef;
+        fn CGRectMakeWithDictionaryRepresentation(dict: CFDictionaryRef, rect: *mut CGRect) -> u8;
+    }
+
+    #[link(name = "objc")]
+    unsafe extern "C" {
+        fn sel_registerName(name: *const c_char) -> *const c_void;
+        fn objc_msgSend();
+        fn objc_autoreleasePoolPush() -> *mut c_void;
+        fn objc_autoreleasePoolPop(pool: *mut c_void);
+    }
+
+    #[link(name = "AppKit", kind = "framework")]
+    unsafe extern "C" {
+        #[link_name = "OBJC_CLASS_$_NSRunningApplication"]
+        static NS_RUNNING_APPLICATION_CLASS: c_void;
+    }
+
+    struct CfRef(CFTypeRef);
+    impl Drop for CfRef {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { CFRelease(self.0) };
+            }
+        }
+    }
+
+    struct AutoreleasePool(*mut c_void);
+    impl AutoreleasePool {
+        fn push() -> Self {
+            Self(unsafe { objc_autoreleasePoolPush() })
+        }
+    }
+    impl Drop for AutoreleasePool {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { objc_autoreleasePoolPop(self.0) };
+            }
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct AppMeta {
+        name: String,
+        key: String,
+        exe: Option<String>,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct ProcStamp {
+        start_sec: u64,
+        start_usec: u64,
+    }
+
+    const MAX_APP_CACHE: usize = 128;
+    static APP_CACHE: Mutex<Option<HashMap<u32, (Option<ProcStamp>, AppMeta)>>> =
+        Mutex::new(None);
+
+    struct ObjcSelectors {
+        running_app_with_pid: *const c_void,
+        localized_name: *const c_void,
+        bundle_identifier: *const c_void,
+        executable_url: *const c_void,
+        path: *const c_void,
+    }
+
+    // SAFETY: Objective-C selectors (`SEL`) are immutable interned process-wide pointers.
+    unsafe impl Send for ObjcSelectors {}
+    unsafe impl Sync for ObjcSelectors {}
+
+    static SELECTORS: OnceLock<ObjcSelectors> = OnceLock::new();
+
+    fn selectors() -> &'static ObjcSelectors {
+        SELECTORS.get_or_init(|| unsafe {
+            ObjcSelectors {
+                running_app_with_pid: sel_registerName(
+                    c"runningApplicationWithProcessIdentifier:".as_ptr(),
+                ),
+                localized_name: sel_registerName(c"localizedName".as_ptr()),
+                bundle_identifier: sel_registerName(c"bundleIdentifier".as_ptr()),
+                executable_url: sel_registerName(c"executableURL".as_ptr()),
+                path: sel_registerName(c"path".as_ptr()),
+            }
+        })
+    }
+
+    unsafe fn cf_string(raw: CFTypeRef) -> Option<String> {
+        if raw.is_null() || unsafe { CFGetTypeID(raw) != CFStringGetTypeID() } {
+            return None;
+        }
+        let fast = unsafe { CFStringGetCStringPtr(raw, K_CF_STRING_ENCODING_UTF8) };
+        if !fast.is_null() {
+            return Some(unsafe { CStr::from_ptr(fast) }.to_string_lossy().into_owned());
+        }
+        let len = unsafe { CFStringGetLength(raw) };
+        let cap = unsafe { CFStringGetMaximumSizeForEncoding(len, K_CF_STRING_ENCODING_UTF8) }
+            .max(0) as usize
+            + 1;
+        let mut buf = vec![0i8; cap];
+        if unsafe { CFStringGetCString(raw, buf.as_mut_ptr(), cap as CFIndex, K_CF_STRING_ENCODING_UTF8) }
+            != 0
+        {
+            return Some(
+                unsafe { CStr::from_ptr(buf.as_ptr()) }
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        }
+        None
+    }
+
+    unsafe fn dict_i64(dict: CFDictionaryRef, key: CFStringRef) -> Option<i64> {
+        let val = unsafe { CFDictionaryGetValue(dict, key) };
+        if val.is_null() || unsafe { CFGetTypeID(val) != CFNumberGetTypeID() } {
+            return None;
+        }
+        let mut out = 0i64;
+        let ok = unsafe {
+            CFNumberGetValue(
+                val,
+                K_CF_NUMBER_SINT64_TYPE,
+                (&raw mut out).cast::<c_void>(),
+            )
+        };
+        (ok != 0).then_some(out)
+    }
+
+    unsafe fn dict_f64(dict: CFDictionaryRef, key: CFStringRef) -> Option<f64> {
+        let val = unsafe { CFDictionaryGetValue(dict, key) };
+        if val.is_null() || unsafe { CFGetTypeID(val) != CFNumberGetTypeID() } {
+            return None;
+        }
+        let mut out = 0f64;
+        let ok = unsafe {
+            CFNumberGetValue(
+                val,
+                K_CF_NUMBER_FLOAT64_TYPE,
+                (&raw mut out).cast::<c_void>(),
+            )
+        };
+        (ok != 0).then_some(out)
+    }
+
+    unsafe fn dict_string(dict: CFDictionaryRef, key: CFStringRef) -> Option<String> {
+        let val = unsafe { CFDictionaryGetValue(dict, key) };
+        unsafe { cf_string(val) }
+    }
+
+    fn proc_stamp(pid: u32) -> Option<ProcStamp> {
+        let raw = libc::pid_t::try_from(pid).ok()?;
+        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+        let ret = unsafe {
+            libc::proc_pidinfo(
+                raw,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                (&raw mut info).cast::<libc::c_void>(),
+                size,
+            )
+        };
+        (ret == size).then_some(ProcStamp {
+            start_sec: info.pbi_start_tvsec,
+            start_usec: info.pbi_start_tvusec,
+        })
+    }
+
+    unsafe fn running_app_meta(pid: u32) -> Option<AppMeta> {
+        let raw_pid = libc::pid_t::try_from(pid).ok()?;
+        let sel = selectors();
+        let class: *const c_void = &raw const NS_RUNNING_APPLICATION_CLASS;
+        let msg_with_pid: unsafe extern "C" fn(*const c_void, *const c_void, libc::pid_t) -> *const c_void =
+            unsafe { std::mem::transmute(objc_msgSend as *const ()) };
+        let msg_obj: unsafe extern "C" fn(*const c_void, *const c_void) -> *const c_void =
+            unsafe { std::mem::transmute(objc_msgSend as *const ()) };
+        let app = unsafe { msg_with_pid(class, sel.running_app_with_pid, raw_pid) };
+        if app.is_null() {
+            return None;
+        }
+        let name = unsafe { cf_string(msg_obj(app, sel.localized_name)) }.unwrap_or_default();
+        let key = unsafe { cf_string(msg_obj(app, sel.bundle_identifier)) }.unwrap_or_default();
+        let url = unsafe { msg_obj(app, sel.executable_url) };
+        let exe = if url.is_null() {
+            None
+        } else {
+            unsafe { cf_string(msg_obj(url, sel.path)) }.filter(|s| !s.is_empty())
+        };
+        Some(AppMeta { name, key, exe })
+    }
+
+    fn app_meta(pid: u32, seen: &mut HashMap<u32, AppMeta>) -> AppMeta {
+        if let Some(meta) = seen.get(&pid) {
+            return meta.clone();
+        }
+        let stamp = proc_stamp(pid);
+        if stamp.is_some()
+            && let Some(cache) = APP_CACHE.lock().unwrap().as_ref()
+            && let Some((cached_stamp, meta)) = cache.get(&pid)
+            && *cached_stamp == stamp
+        {
+            seen.insert(pid, meta.clone());
+            return meta.clone();
+        }
+        let meta = unsafe { running_app_meta(pid) }.unwrap_or_default();
+        if let Some(stamp) = stamp
+            && (!meta.name.is_empty() || !meta.key.is_empty())
+        {
+            let mut cache = APP_CACHE.lock().unwrap();
+            let map = cache.get_or_insert_with(HashMap::new);
+            if map.len() >= MAX_APP_CACHE {
+                map.clear();
+            }
+            map.insert(pid, (Some(stamp), meta.clone()));
+        }
+        seen.insert(pid, meta.clone());
+        meta
+    }
 
     pub fn windows() -> Result<Vec<Window>, String> {
-        let mut cmd = Command::new("/usr/bin/osascript");
-        cmd.args(["-l", "JavaScript", "-e", SCRIPT]);
-        let out = crate::process::output_within(&mut cmd, Duration::from_secs(10))
-            .map_err(|e| format!("couldn't run osascript: {e:#}"))?;
-        if !out.status.success() {
-            return Err(format!(
-                "osascript couldn't list windows: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
+        let _pool = AutoreleasePool::push();
+        let list_ref = unsafe {
+            CGWindowListCopyWindowInfo(
+                K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY
+                    | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS,
+                K_CG_NULL_WINDOW_ID,
+            )
+        };
+        let _guard = CfRef(list_ref);
+        if list_ref.is_null() {
+            return Err("CoreGraphics couldn't list windows".into());
         }
-        super::parse(&String::from_utf8_lossy(&out.stdout))
+
+        let count = unsafe { CFArrayGetCount(list_ref) };
+        let mut apps = HashMap::new();
+        let mut out = Vec::with_capacity(MAX_WINDOWS);
+        let dict_type = unsafe { CFDictionaryGetTypeID() };
+
+        for i in 0..count {
+            if out.len() >= MAX_WINDOWS {
+                break;
+            }
+            let dict = unsafe { CFArrayGetValueAtIndex(list_ref, i) };
+            if dict.is_null() || unsafe { CFGetTypeID(dict) != dict_type } {
+                continue;
+            }
+            if unsafe { dict_i64(dict, kCGWindowLayer) } != Some(0) {
+                continue;
+            }
+            if let Some(alpha) = unsafe { dict_f64(dict, kCGWindowAlpha) }
+                && alpha <= 0.0
+            {
+                continue;
+            }
+            let bounds_dict = unsafe { CFDictionaryGetValue(dict, kCGWindowBounds) };
+            if bounds_dict.is_null() || unsafe { CFGetTypeID(bounds_dict) != dict_type } {
+                continue;
+            }
+            let mut rect = CGRect::default();
+            if unsafe { CGRectMakeWithDictionaryRepresentation(bounds_dict, &raw mut rect) } == 0
+                || rect.size.width < 40.0
+                || rect.size.height < 40.0
+            {
+                continue;
+            }
+            let Some(pid_i64) = (unsafe { dict_i64(dict, kCGWindowOwnerPID) }) else {
+                continue;
+            };
+            let Ok(pid) = u32::try_from(pid_i64) else {
+                continue;
+            };
+            let Some(id_i64) = (unsafe { dict_i64(dict, kCGWindowNumber) }) else {
+                continue;
+            };
+            let Ok(id) = u64::try_from(id_i64) else {
+                continue;
+            };
+            let owner = unsafe { dict_string(dict, kCGWindowOwnerName) }.unwrap_or_default();
+            let title = unsafe { dict_string(dict, kCGWindowName) };
+            let meta = app_meta(pid, &mut apps);
+            out.push(Window {
+                id,
+                pid,
+                app: if meta.name.is_empty() {
+                    owner.clone()
+                } else {
+                    meta.name
+                },
+                key: if meta.key.is_empty() { owner } else { meta.key },
+                title,
+                exe: meta.exe,
+            });
+        }
+        Ok(out)
     }
 }
 

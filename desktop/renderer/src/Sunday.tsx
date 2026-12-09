@@ -1,7 +1,7 @@
 // Sunday, OpenAgora's personal agent: Hermes under its own `sunday` profile.
 // OpenAgora shows Hermes's own dashboard and settings; nothing here
 // reimplements them or touches credentials.
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { memo, useEffect, useRef, useState, type ReactNode } from "react";
 import { bridge, errorText, osName, type App as Listing, type SundaySetupChoice, type SundayStatus } from "./api";
 import { Commands, Dialog, ExternalLink, Row, SwitchRow, useNotify } from "./ui";
 
@@ -60,7 +60,7 @@ export function sundayStage(status: SundayStatus | null): SundayStage {
 
 /** Sunday's home until its dashboard runs: one step at a time, from using
  *  Sunday at all to starting it. */
-export function SundayHome(props: {
+export const SundayHome = memo(function SundayHome(props: {
   status: SundayStatus | null;
   error: string | null;
   listing: Listing | undefined;
@@ -139,7 +139,7 @@ export function SundayHome(props: {
       </p>}
     </section>
   );
-}
+});
 
 /** Asks, above Sunday's dashboard, whether Sunday may use OpenAgora. */
 function ConnectBanner(props: { busy?: string; onConnect: () => void }) {
@@ -173,7 +173,7 @@ interface WebviewElement extends HTMLElement {
 }
 
 /** Hermes's dashboard for Sunday's profile. */
-export function SundayDashboard(props: { status: SundayStatus; visible: boolean; route: string; busy?: string; onConnect: () => void }) {
+export const SundayDashboard = memo(function SundayDashboard(props: { status: SundayStatus; visible: boolean; route: string; busy?: string; onConnect: () => void }) {
   const { status } = props;
   const ref = useRef<WebviewElement | null>(null);
   const [src] = useState(() => dashboardUrl(status.url!, props.route, status.profile));
@@ -219,7 +219,7 @@ export function SundayDashboard(props: { status: SundayStatus; visible: boolean;
       <webview ref={ref} src={src} partition="persist:sunday" className="webview" />
     </div>
   );
-}
+});
 
 /** Settings → Sunday: Hermes's own pages for Sunday's profile, OpenAgora's
  *  connection to it, and leaving or removing Sunday. */

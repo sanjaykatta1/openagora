@@ -2,7 +2,7 @@
 // It shows Sunday's chat (Hermes's own, from Sunday's dashboard) and what
 // Sunday can see of the window the shortcut was pressed over. The user's
 // choices here go to the engine, which keeps them and enforces them.
-import { useCallback, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { bridge, errorText, type ConfirmRequest, type ShortcutState, type SundayStatus } from "./api";
 import { AgentConfirm } from "./Confirm";
 import { dashboardUrl, PROVIDER_NOTICE } from "./Sunday";
@@ -15,7 +15,7 @@ const DESK_MAX_FILES = 10;
 type CaptureOptions = { allow?: "once" | "always"; key?: string; pick?: boolean };
 
 /** What Sunday can see of the window the shortcut was pressed over. */
-function Seeing(props: { state: ShortcutState | null; busy: boolean; onCapture: (options: CaptureOptions) => void }) {
+const Seeing = memo(function Seeing(props: { state: ShortcutState | null; busy: boolean; onCapture: (options: CaptureOptions) => void }) {
   const { state, busy } = props;
   if (!state) return null;
   const app = state.target?.app ?? "this window";
@@ -58,7 +58,7 @@ function Seeing(props: { state: ShortcutState | null; busy: boolean; onCapture: 
     default:
       return null;
   }
-}
+});
 
 export function Panel() {
   const [toast, notify] = useToast();
@@ -68,20 +68,42 @@ export function Panel() {
   const [busy, setBusy] = useState(false);
   const [dragging, setDragging] = useState(false);
   const picker = useRef<HTMLInputElement | null>(null);
+  const daemonPushRef = useRef(false);
+  const lastRefreshAt = useRef(0);
+  const refreshingRef = useRef<Promise<void> | null>(null);
 
   const refresh = useCallback(async () => {
     if (!bridge) return;
-    try { setStatus(await bridge.sundayStatus()); } catch { setStatus(null); }
+    if (refreshingRef.current) return refreshingRef.current;
+    const now = Date.now();
+    if (now - lastRefreshAt.current < 400) return;
+    lastRefreshAt.current = now;
+    const run = (async () => {
+      try { setStatus(await bridge!.sundayStatus()); } catch { setStatus(null); }
+    })().finally(() => {
+      if (refreshingRef.current === run) refreshingRef.current = null;
+    });
+    refreshingRef.current = run;
+    return run;
   }, []);
 
   useEffect(() => {
     if (!bridge) return;
     void refresh();
+    void bridge.daemonPush?.().then((push) => { daemonPushRef.current = push; }, () => {});
+    const offCaps = bridge.onDaemonCapabilities?.((push) => { daemonPushRef.current = push; });
+    const offSunday = bridge.onSundayChanged?.(() => {
+      lastRefreshAt.current = 0;
+      void refresh();
+    });
     void bridge.panel.state().then((s) => s && setState(s));
-    const offState = bridge.panel.onState((s) => { setState(s); void refresh(); });
+    const offState = bridge.panel.onState((s) => {
+      setState(s);
+      if (s.phase === "looking" && !daemonPushRef.current) void refresh();
+    });
     const offAsk = bridge.onConfirm((request) => setAsks((a) => [...a, request]));
     const offDone = bridge.onConfirmDone((id) => setAsks((a) => a.filter((r) => r.id !== id)));
-    return () => { offState(); offAsk(); offDone(); };
+    return () => { offCaps?.(); offSunday?.(); offState(); offAsk(); offDone(); };
   }, [refresh]);
 
   useEffect(() => {

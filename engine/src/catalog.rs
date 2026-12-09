@@ -3,18 +3,19 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
 use anyhow::{Context, Result, bail};
 
 use crate::manifest::{Manifest, Role};
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Listing {
     pub path: PathBuf,
     pub manifest: Manifest,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct Catalog {
     pub listings: BTreeMap<String, Listing>,
 }
@@ -23,16 +24,30 @@ mod embedded {
     include!(concat!(env!("OUT_DIR"), "/embedded_catalog.rs"));
 }
 
+static EMBEDDED_CATALOG: OnceLock<Arc<Catalog>> = OnceLock::new();
+
 impl Catalog {
+    /// Shared built-in catalog snapshot cached in memory for this process.
+    pub fn embedded_shared() -> Result<Arc<Catalog>> {
+        if let Some(catalog) = EMBEDDED_CATALOG.get() {
+            return Ok(Arc::clone(catalog));
+        }
+        let catalog = Arc::new(Catalog::collect(embedded::EMBEDDED.iter().map(
+            |(folder, text)| {
+                parse_listing(
+                    PathBuf::from(format!("<built-in>/{folder}/app.toml")),
+                    folder,
+                    text,
+                )
+            },
+        ))?);
+        let _ = EMBEDDED_CATALOG.set(Arc::clone(&catalog));
+        Ok(EMBEDDED_CATALOG.get().map(Arc::clone).unwrap_or(catalog))
+    }
+
     /// The catalog snapshot built into this binary.
     pub fn embedded() -> Result<Catalog> {
-        Catalog::collect(embedded::EMBEDDED.iter().map(|(folder, text)| {
-            parse_listing(
-                PathBuf::from(format!("<built-in>/{folder}/app.toml")),
-                folder,
-                text,
-            )
-        }))
+        Ok((*Self::embedded_shared()?).clone())
     }
 
     /// Loads every listing under `<root>/apps`.

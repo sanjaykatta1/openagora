@@ -2,12 +2,25 @@
 //! Linux and Windows 10+), which also honours the user's proxy settings.
 
 use std::env;
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::Path;
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
+
+const API_CURL_TIMEOUTS: &[&str] = &["--connect-timeout", "15", "--max-time", "60"];
+const DOWNLOAD_CURL_TIMEOUTS: &[&str] = &[
+    "--connect-timeout",
+    "15",
+    "--max-time",
+    "600",
+    "--speed-limit",
+    "1024",
+    "--speed-time",
+    "30",
+];
 
 #[derive(Debug, Clone)]
 pub struct Asset {
@@ -42,7 +55,8 @@ pub fn latest_release(repo: &str) -> Result<Release> {
         args.push(format!("Authorization: Bearer {token}"));
     }
     args.push(url.clone());
-    let body = curl(&args).with_context(|| format!("looking up the latest release of {repo}"))?;
+    let body = curl(API_CURL_TIMEOUTS, &args)
+        .with_context(|| format!("looking up the latest release of {repo}"))?;
     let json: serde_json::Value =
         serde_json::from_slice(&body).with_context(|| format!("reading {url}"))?;
     let assets = json["assets"]
@@ -83,18 +97,21 @@ pub fn pick<'a>(release: &'a Release, pattern: &str) -> Result<&'a Asset> {
 
 /// Downloads `asset` to `dest`, verifying its SHA-256 when GitHub reports one.
 pub fn download(asset: &Asset, dest: &Path) -> Result<()> {
-    curl(&[
-        "-o".to_string(),
-        dest.display().to_string(),
-        asset.url.clone(),
-    ])
+    curl(
+        DOWNLOAD_CURL_TIMEOUTS,
+        &[
+            "-o".to_string(),
+            dest.display().to_string(),
+            asset.url.clone(),
+        ],
+    )
     .with_context(|| format!("downloading {}", asset.name))?;
     if let Some(expected) = asset
         .digest
         .as_deref()
         .and_then(|d| d.strip_prefix("sha256:"))
     {
-        let actual = sha256_hex(&fs::read(dest)?);
+        let actual = sha256_file_hex(dest)?;
         if !actual.eq_ignore_ascii_case(expected) {
             let _ = fs::remove_file(dest);
             bail!("{} failed its checksum check; it was deleted", asset.name);
@@ -110,9 +127,28 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
-fn curl(args: &[String]) -> Result<Vec<u8>> {
+fn sha256_file_hex(path: &Path) -> Result<String> {
+    let mut file = File::open(path).with_context(|| format!("reading {}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65_536];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect())
+}
+
+fn curl(extra: &[&str], args: &[String]) -> Result<Vec<u8>> {
     let out = Command::new("curl")
         .args(["-fsSL", "--retry", "2"])
+        .args(extra)
         .args(args)
         .output()
         .context("running curl (is it installed?)")?;

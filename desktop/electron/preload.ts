@@ -83,6 +83,28 @@ contextBridge.exposeInMainWorld("openagora", {
     disconnect: (app: string) => ipcRenderer.invoke("app-disconnect", app),
   },
   auditLog: () => ipcRenderer.invoke("audit-log"),
+  settingsSnapshot: () => ipcRenderer.invoke("settings-snapshot"),
+  daemonPush: () => ipcRenderer.invoke("daemon-push"),
+  onCatalogChanged: (callback: () => void) => {
+    const handler = () => callback();
+    ipcRenderer.on("catalog-changed", handler);
+    return () => ipcRenderer.removeListener("catalog-changed", handler);
+  },
+  onSundayChanged: (callback: () => void) => {
+    const handler = () => callback();
+    ipcRenderer.on("sunday-changed", handler);
+    return () => ipcRenderer.removeListener("sunday-changed", handler);
+  },
+  onBackgroundChanged: (callback: () => void) => {
+    const handler = () => callback();
+    ipcRenderer.on("background-changed", handler);
+    return () => ipcRenderer.removeListener("background-changed", handler);
+  },
+  onDaemonCapabilities: (callback: (push: boolean) => void) => {
+    const handler = (_e: IpcRendererEvent, push: boolean) => callback(push);
+    ipcRenderer.on("daemon-capabilities", handler);
+    return () => ipcRenderer.removeListener("daemon-capabilities", handler);
+  },
   background: {
     indicator: () => ipcRenderer.invoke("background-indicator"),
     status: () => ipcRenderer.invoke("background-status"),

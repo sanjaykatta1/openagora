@@ -1,7 +1,7 @@
-// Settings, in tabs. Sunday's tabs show only to people who use Sunday; each
-// tab reads what it shows from the engine when it opens.
-import type { ReactNode } from "react";
-import type { App, BackgroundState, SundayStatus } from "./api";
+// Settings, in tabs. Sunday's tabs show only to people who use Sunday; when
+// connected to the running engine, one snapshot IPC loads every tab cleanly.
+import { memo, useCallback, useEffect, useState, type ReactNode } from "react";
+import { bridge, type App, type AuditEntry, type BackgroundState, type BackgroundStatus, type BrokerState, type CodingAgentsState, type MemoryState, type SettingsSnapshot, type SundayStatus } from "./api";
 import { ActivitySettings } from "./Activity";
 import { CodingAgentsSettings } from "./CodingAgents";
 import { GeneralSettings } from "./General";
@@ -20,7 +20,7 @@ const TABS: { id: SettingsTab; label: string; sunday?: true }[] = [
   { id: "activity", label: "Activity" },
 ];
 
-export function Settings(props: {
+export const Settings = memo(function Settings(props: {
   tab: SettingsTab;
   onTab: (tab: SettingsTab) => void;
   /** The user uses Sunday. */
@@ -34,16 +34,46 @@ export function Settings(props: {
   onRemove: () => void;
   onBackground: (state: BackgroundState) => void;
 }) {
+  const [snapshotState, setSnapshotState] = useState<{ ready: boolean; data: SettingsSnapshot | null }>({
+    ready: !bridge?.settingsSnapshot,
+    data: null,
+  });
+
+  useEffect(() => {
+    const read = bridge?.settingsSnapshot;
+    if (!read) return;
+    let alive = true;
+    void read().then(
+      (data) => { if (alive) setSnapshotState({ ready: true, data }); },
+      () => { if (alive) setSnapshotState({ ready: true, data: null }); },
+    );
+    return () => { alive = false; };
+  }, []);
+
+  const updateBroker = useCallback((broker: BrokerState) =>
+    setSnapshotState((s) => (s.data ? { ...s, data: { ...s.data, broker } } : s)), []);
+  const updateAgents = useCallback((codingAgents: CodingAgentsState) =>
+    setSnapshotState((s) => (s.data ? { ...s, data: { ...s.data, codingAgents } } : s)), []);
+  const updateMemory = useCallback((memory: MemoryState) =>
+    setSnapshotState((s) => (s.data ? { ...s, data: { ...s.data, memory } } : s)), []);
+  const updateBackground = useCallback((background: BackgroundStatus) =>
+    setSnapshotState((s) => (s.data ? { ...s, data: { ...s.data, background } } : s)), []);
+  const updateAudit = useCallback((audit: AuditEntry[]) =>
+    setSnapshotState((s) => (s.data ? { ...s, data: { ...s.data, audit } } : s)), []);
+
+  const snapshot = snapshotState.data;
+  const effectiveSunday = props.status ?? snapshot?.sunday ?? null;
   const tabs = TABS.filter((t) => props.sunday || !t.sunday);
   const tab = tabs.find((t) => t.id === props.tab) ?? tabs[0];
   const content: Record<SettingsTab, () => ReactNode> = {
     general: () => <GeneralSettings sunday={props.sunday} />,
-    sunday: () => <SundaySettings status={props.status} busy={props.busy} onConnect={props.onConnect}
+    sunday: () => <SundaySettings status={effectiveSunday} busy={props.busy} onConnect={props.onConnect}
       onOpenPage={props.onOpenPage} onStopUsing={props.onStopUsing} onRemove={props.onRemove} />,
-    privacy: () => <PrivacySettings />,
-    agents: () => <CodingAgentsSettings apps={props.apps} />,
-    memory: () => <MemorySettings onBackground={props.onBackground} />,
-    activity: () => <ActivitySettings />,
+    privacy: () => <PrivacySettings initial={snapshot?.broker} ready={snapshotState.ready} onUpdate={updateBroker} />,
+    agents: () => <CodingAgentsSettings apps={props.apps} initial={snapshot?.codingAgents} ready={snapshotState.ready} onUpdate={updateAgents} />,
+    memory: () => <MemorySettings onBackground={props.onBackground} initialMemory={snapshot?.memory}
+      initialBackground={snapshot?.background} ready={snapshotState.ready} onUpdateMemory={updateMemory} onUpdateBackground={updateBackground} />,
+    activity: () => <ActivitySettings initial={snapshot?.audit} ready={snapshotState.ready} onUpdate={updateAudit} />,
   };
   return (
     <section className="page">
@@ -56,4 +86,4 @@ export function Settings(props: {
       <div className="tabpanel" role="tabpanel" aria-label={tab.label}>{content[tab.id]()}</div>
     </section>
   );
-}
+});

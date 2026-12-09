@@ -151,6 +151,9 @@ fn detach(cmd: &mut Command) {
 
 #[cfg(unix)]
 pub fn alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
     let Ok(raw) = libc::pid_t::try_from(pid) else {
         return false;
     };
@@ -173,7 +176,31 @@ fn zombie(pid: u32) -> bool {
         .unwrap_or(false)
 }
 
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(target_os = "macos")]
+fn zombie(pid: u32) -> bool {
+    let Ok(raw) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    const KINFO_PROC_SIZE: usize = 648;
+    const KP_PROC_P_STAT_OFFSET: usize = 36;
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, raw];
+    let mut buf = [0u8; KINFO_PROC_SIZE];
+    let mut len = buf.len();
+    // SAFETY: `mib` is 4 c_ints; `buf` is a stack buffer of `len` bytes matching 64-bit macOS `struct kinfo_proc`.
+    let rc = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as libc::c_uint,
+            buf.as_mut_ptr().cast::<libc::c_void>(),
+            &raw mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    rc == 0 && len >= KINFO_PROC_SIZE && buf[KP_PROC_P_STAT_OFFSET] == libc::SZOMB as u8
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
 fn zombie(pid: u32) -> bool {
     Command::new("ps")
         .args(["-o", "stat=", "-p", &pid.to_string()])
@@ -188,11 +215,34 @@ fn zombie(pid: u32) -> bool {
 
 #[cfg(windows)]
 pub fn alive(pid: u32) -> bool {
-    Command::new("tasklist")
-        .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).contains(&format!("\"{pid}\"")))
-        .unwrap_or(false)
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+        WaitForSingleObject,
+    };
+    const STILL_ACTIVE: u32 = 259;
+
+    if pid == 0 {
+        return false;
+    }
+    let mut handle = unsafe {
+        OpenProcess(
+            PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+            0,
+            pid,
+        )
+    };
+    if handle.is_null() {
+        handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+    }
+    if handle.is_null() {
+        return std::io::Error::last_os_error().raw_os_error() == Some(ERROR_ACCESS_DENIED as i32);
+    }
+    let wait = unsafe { WaitForSingleObject(handle, 0) };
+    let mut exit_code = 0u32;
+    let has_code = unsafe { GetExitCodeProcess(handle, &mut exit_code) != 0 };
+    unsafe { CloseHandle(handle) };
+    wait == WAIT_TIMEOUT && (!has_code || exit_code == STILL_ACTIVE)
 }
 
 /// Asks the app to exit, then forces it after `grace`.
@@ -273,5 +323,32 @@ pub fn wait_healthy(child: &mut Child, timeout: Duration, check: impl Fn() -> bo
             bail!("the app did not become ready within {}s", timeout.as_secs());
         }
         sleep(Duration::from_millis(250));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn alive_tracks_current_and_exited_process() {
+        assert!(alive(std::process::id()));
+        assert!(!alive(0));
+
+        #[cfg(unix)]
+        {
+            let mut child = Command::new("/bin/sh")
+                .args(["-c", "exit 0"])
+                .spawn()
+                .unwrap();
+            let pid = child.id();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline && alive(pid) {
+                sleep(Duration::from_millis(10));
+            }
+            assert!(!alive(pid), "zombie/exited child should not be alive");
+            let _ = child.wait();
+            assert!(!alive(pid));
+        }
     }
 }

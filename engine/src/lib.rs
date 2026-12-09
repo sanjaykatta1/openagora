@@ -29,6 +29,7 @@ pub mod oauth;
 pub mod opencode;
 pub mod paths;
 pub mod process;
+pub mod projects;
 pub mod screen_text;
 pub mod sessions;
 pub mod state;

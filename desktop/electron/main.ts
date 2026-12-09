@@ -3,17 +3,18 @@
 // Sunday's shortcut and panel, and the menu bar or tray icon that keeps
 // OpenAgora running after its window closes.
 
-import { app, BaseWindow, BrowserWindow, clipboard, ClipboardItem, globalShortcut, ipcMain, Menu, nativeImage, nativeTheme, screen, session, shell, systemPreferences, Tray } from "electron";
+import { app, BaseWindow, BrowserWindow, clipboard, ClipboardItem, dialog, globalShortcut, ipcMain, Menu, nativeImage, nativeTheme, screen, session, shell, systemPreferences, Tray } from "electron";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { readAgentPreferences, saveAgentPreferences } from "./preferences";
 import { registerUpdater } from "./updater";
 import { commandDirectories, launchAgent } from "./agent-launcher";
+import { AcpClient, type AcpContentBlock } from "./acp";
 import { EngineLink, parseBackground, type BackgroundState, type ConfirmAnswer, type ConfirmRequest, type Picture } from "./engine-link";
 import { capture, mayCapture, screenAccess } from "./capture";
 import { appMenuTemplate, pagePermission } from "./lockdown";
-import { readDesktopSettings, saveDesktopSettings, type DesktopSettings } from "./desktop-settings";
+import { clampPanelBounds, readDesktopSettings, saveDesktopSettings, savePanelBounds, type DesktopSettings } from "./desktop-settings";
 import { TRAY_ICON } from "./tray-icon";
 import { windowIcon } from "./app-icon";
 import { launchAtLogin, refreshLaunchAtLogin, setLaunchAtLogin, startedAtLogin } from "./login-item";
@@ -232,16 +233,51 @@ interface ShortcutState {
 
 let shortcutState: ShortcutState | null = null;
 let lastPicture: string | null = null;
+let panelSaveTimer: NodeJS.Timeout | null = null;
+let ignorePanelBoundsUntil = 0;
+const acp = new AcpClient({ appVersion: app.getVersion() });
+
+function broadcastToWindows(channel: string, ...args: unknown[]): void {
+  for (const window of [mainWin, panelWin]) {
+    if (window && !window.isDestroyed()) window.webContents.send(channel, ...args);
+  }
+}
+
+acp.on("status", (st) => broadcastToWindows("acp-status", st));
+acp.on("update", (u) => broadcastToWindows("acp-update", u));
+acp.on("permission", (p) => broadcastToWindows("acp-permission", p));
+acp.on("permission-done", (id) => broadcastToWindows("acp-permission-done", id));
+
+function sundayGlobalWorkspace(): string {
+  const dir = path.join(app.getPath("userData"), "all-projects-workspace");
+  fs.mkdirSync(dir, { recursive: true });
+  return dir;
+}
 
 function sendPanel(state: ShortcutState): void {
   shortcutState = state;
   if (panelWin && !panelWin.isDestroyed()) panelWin.webContents.send("panel-state", state);
 }
 
+function persistPanelBounds(window: BrowserWindow): void {
+  if (quitting || window.isDestroyed() || !window.isVisible() || Date.now() < ignorePanelBoundsUntil) return;
+  if (panelSaveTimer) clearTimeout(panelSaveTimer);
+  panelSaveTimer = setTimeout(() => {
+    panelSaveTimer = null;
+    if (quitting || window.isDestroyed() || !window.isVisible() || Date.now() < ignorePanelBoundsUntil) return;
+    const raw = window.getBounds();
+    const area = screen.getDisplayMatching(raw).workArea;
+    const clamped = clampPanelBounds(raw, area);
+    settings = savePanelBounds(app.getPath("userData"), clamped);
+  }, 200);
+}
+
 function createPanel(): BrowserWindow {
+  const saved = settings?.panelBounds;
   const window = new BrowserWindow({
-    width: 440,
-    height: 680,
+    width: saved?.width ?? 440,
+    height: saved?.height ?? 680,
+    ...(saved ? { x: saved.x, y: saved.y } : {}),
     minWidth: 360,
     minHeight: 420,
     show: false,
@@ -271,6 +307,8 @@ function createPanel(): BrowserWindow {
     event.preventDefault();
     window.hide();
   });
+  window.on("move", () => persistPanelBounds(window));
+  window.on("resize", () => persistPanelBounds(window));
   window.on("closed", () => { if (panelWin === window) panelWin = null; });
   window.on("show", reportWindows);
   window.on("hide", reportWindows);
@@ -283,11 +321,18 @@ function createPanel(): BrowserWindow {
 function showPanel(state: ShortcutState): void {
   if (!panelWin || panelWin.isDestroyed()) panelWin = createPanel();
   const window = panelWin;
-  // Top right of the screen the pointer is on.
-  const area = screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).workArea;
-  const [width, height] = window.getSize();
-  const fitted = Math.min(height, area.height - 48);
-  window.setBounds({ x: area.x + area.width - width - 24, y: area.y + 24, width, height: fitted });
+  ignorePanelBoundsUntil = Date.now() + 250;
+  const saved = settings?.panelBounds;
+  if (saved) {
+    const area = screen.getDisplayMatching(saved).workArea;
+    window.setBounds(clampPanelBounds(saved, area));
+  } else {
+    // Top right of the screen the pointer is on.
+    const area = screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).workArea;
+    const [width, height] = window.getSize();
+    const fitted = Math.min(height, area.height - 48);
+    window.setBounds({ x: area.x + area.width - width - 24, y: area.y + 24, width, height: fitted });
+  }
   sendPanel(state);
   window.show();
   window.focus();
@@ -336,6 +381,7 @@ async function capturePressed(params: { allow?: "once" | "always"; key?: string;
     state = { ...before, phase: "error", error: message(e) };
   }
   sendPanel(state);
+  if (state.item) broadcastToWindows("desk-changed");
   return state;
 }
 
@@ -609,7 +655,9 @@ const TEXT_TYPES: Record<string, string> = { ".txt": "text/plain", ".md": "text/
 
 async function addToDesk(params: Record<string, unknown>): Promise<unknown> {
   if (!link?.connected) throw new Error("OpenAgora's engine isn't running");
-  return link.request("desk/add", params, 30_000);
+  const added = await link.request("desk/add", params, 30_000);
+  broadcastToWindows("desk-changed");
+  return added;
 }
 
 /** Whether a message comes from OpenAgora's own pages: the main window or
@@ -629,8 +677,78 @@ function handle(channel: string, listener: (event: Electron.IpcMainInvokeEvent, 
 
 /** Plain text for the engine's command line: one line, not an option. */
 function argument(value: unknown, what: string): string {
-  if (typeof value !== "string" || !value.trim() || value.length > 200 || /[\r\n\0]/.test(value)) throw new Error(`invalid ${what}`);
-  return value.trim();
+  if (typeof value !== "string") throw new Error(`invalid ${what}`);
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 200 || /[\r\n\0]/.test(trimmed) || trimmed.startsWith("-")) {
+    throw new Error(`invalid ${what}`);
+  }
+  return trimmed;
+}
+
+function safeRealpath(p: string): string {
+  const resolved = path.resolve(p);
+  try {
+    return fs.realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
+const MAX_PROMPT_BLOCKS = 20;
+const MAX_PROMPT_TEXT_CHARS = 200_000;
+const MAX_PROMPT_IMAGE_B64 = 14 * 1024 * 1024;
+const ALLOWED_PROMPT_MIMES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
+const ALLOWED_RESOURCE_SCHEMES = new Set(["https:", "http:", "openagora:"]);
+
+function validateAcpPrompt(prompt: unknown): AcpContentBlock[] {
+  if (!Array.isArray(prompt) || prompt.length === 0 || prompt.length > MAX_PROMPT_BLOCKS) {
+    throw new Error("invalid prompt");
+  }
+  let totalText = 0;
+  const validated: AcpContentBlock[] = [];
+  for (const raw of prompt) {
+    if (!raw || typeof raw !== "object") throw new Error("invalid prompt block");
+    const block = raw as Record<string, unknown>;
+    if (block.type === "text") {
+      if (typeof block.text !== "string") throw new Error("invalid text block");
+      totalText += block.text.length;
+      if (totalText > MAX_PROMPT_TEXT_CHARS) throw new Error("prompt text exceeds maximum size");
+      validated.push({ type: "text", text: block.text });
+    } else if (block.type === "image") {
+      if (
+        typeof block.mimeType !== "string"
+        || !ALLOWED_PROMPT_MIMES.has(block.mimeType)
+        || typeof block.data !== "string"
+        || block.data.length === 0
+        || block.data.length > MAX_PROMPT_IMAGE_B64
+        || !/^[A-Za-z0-9+/]+={0,2}$/.test(block.data)
+      ) {
+        throw new Error("invalid image block");
+      }
+      validated.push({ type: "image", mimeType: block.mimeType, data: block.data });
+    } else if (block.type === "resource_link") {
+      if (typeof block.uri !== "string" || block.uri.length === 0 || block.uri.length > 2048) {
+        throw new Error("invalid resource link");
+      }
+      let parsed: URL;
+      try {
+        parsed = new URL(block.uri);
+      } catch {
+        throw new Error("invalid resource link URL");
+      }
+      if (!ALLOWED_RESOURCE_SCHEMES.has(parsed.protocol)) {
+        throw new Error("unsupported resource link scheme");
+      }
+      validated.push({
+        type: "resource_link",
+        uri: parsed.toString(),
+        ...(typeof block.name === "string" && block.name.trim() ? { name: block.name.trim().slice(0, 200) } : {}),
+      });
+    } else {
+      throw new Error("unsupported prompt block type");
+    }
+  }
+  return validated;
 }
 
 function registerIpc(): void {
@@ -653,6 +771,9 @@ function registerIpc(): void {
   for (const action of ["uninstall", "start", "stop", "open"] as const) {
     handle(action, async (_e, id: unknown) => {
       const appId = checkId(id);
+      if (appId === "hermes" && (action === "stop" || action === "uninstall")) {
+        acp.stop();
+      }
       invalidateCatalog();
       const method = `app/${action}`;
       if (await daemonSupports(method)) return link!.request(method, { id: appId }, 120_000);
@@ -688,6 +809,7 @@ function registerIpc(): void {
     return runEngine(["sunday", "connect", "--yes"]);
   });
   handle("sunday-disconnect", async () => {
+    acp.stop();
     if (await daemonSupports("sunday/disconnect")) return link!.request("sunday/disconnect", {});
     return runEngine(["sunday", "disconnect", "--yes"]);
   });
@@ -701,6 +823,7 @@ function registerIpc(): void {
       existing: ["--use-existing"],
     };
     if (typeof choice !== "string" || !Object.hasOwn(flags, choice)) throw new Error("invalid setup choice");
+    acp.stop();
     if (await daemonSupports("sunday/setup")) return link!.request("sunday/setup", { choice }, 120_000);
     return runEngine(["sunday", "setup", ...flags[choice]]);
   });
@@ -802,6 +925,190 @@ function registerIpc(): void {
     if (!r.ok) throw new Error(r.stderr || `could not read ${what}`);
     return JSON.parse(r.stdout);
   };
+  const ipcOrEngineJson = async (
+    method: string,
+    params: Record<string, unknown>,
+    cliArgs: string[],
+    what: string,
+  ) => {
+    if (link?.connected) {
+      try {
+        return await link.request(method, params, 30_000);
+      } catch { /* fall back cleanly to CLI if daemon disconnected mid-call */ }
+    }
+    return engineJson(cliArgs, what);
+  };
+
+  // Live Desk Tray & Projects registry (daemon-first IPC with CLI fallback).
+  handle("desk-list", async () => {
+    if (link?.connected) {
+      try {
+        return await link.request("desk/list", {}, 15_000);
+      } catch { /* fallback below */ }
+    }
+    const raw = await engineJson(["desk", "list", "--json"], "desk");
+    return Array.isArray(raw) ? { items: raw } : raw;
+  });
+  handle("desk-remove", async (_e, id: unknown) => {
+    const itemId = argument(id, "desk item id");
+    const res = link?.connected
+      ? await link.request("desk/remove", { id: itemId }, 15_000)
+      : await (async () => {
+          const r = await runEngine(["desk", "remove", "--", itemId]);
+          if (!r.ok) throw new Error(r.stderr || "could not remove desk item");
+          return { removed: true };
+        })();
+    broadcastToWindows("desk-changed");
+    return res;
+  });
+
+  const resolveAllowedAcpCwd = async (rawCwd?: unknown): Promise<string> => {
+    const globalDir = sundayGlobalWorkspace();
+    if (rawCwd === undefined || rawCwd === null) return globalDir;
+    if (typeof rawCwd !== "string") throw new Error("invalid project cwd");
+    const trimmed = rawCwd.trim();
+    if (!trimmed) return globalDir;
+    if (/[\r\n\0]/.test(trimmed) || !path.isAbsolute(trimmed)) {
+      throw new Error("project cwd must be an absolute path");
+    }
+    const target = safeRealpath(trimmed);
+    if (target === safeRealpath(globalDir)) return globalDir;
+    const listed = (await ipcOrEngineJson(
+      "projects/list",
+      {},
+      ["projects", "list", "--json"],
+      "projects",
+    )) as { projects?: Array<{ root?: unknown; worktrees?: unknown[] }> };
+    const allowed = new Map<string, string>();
+    for (const p of listed?.projects ?? []) {
+      if (typeof p?.root === "string" && p.root.trim()) {
+        allowed.set(safeRealpath(p.root), p.root);
+      }
+      if (Array.isArray(p?.worktrees)) {
+        for (const wt of p.worktrees) {
+          if (typeof wt === "string" && wt.trim()) {
+            allowed.set(safeRealpath(wt), wt);
+          }
+        }
+      }
+    }
+    const matched = allowed.get(target);
+    if (!matched) {
+      throw new Error("workspace folder must be an added or discovered project");
+    }
+    return matched;
+  };
+
+  handle("projects-list", () =>
+    ipcOrEngineJson("projects/list", {}, ["projects", "list", "--json"], "projects"),
+  );
+  handle("projects-add", async (event, inputPath?: unknown, name?: unknown) => {
+    let targetPath = typeof inputPath === "string" ? inputPath.trim() : "";
+    if (!targetPath) {
+      const owner = BrowserWindow.fromWebContents(event.sender) ?? mainWin ?? undefined;
+      const picked = owner
+        ? await dialog.showOpenDialog(owner, { title: "Add Project Folder", properties: ["openDirectory"] })
+        : await dialog.showOpenDialog({ title: "Add Project Folder", properties: ["openDirectory"] });
+      if (picked.canceled || picked.filePaths.length === 0) {
+        return { canceled: true };
+      }
+      targetPath = picked.filePaths[0];
+    }
+    if (!path.isAbsolute(targetPath) || /[\r\n\0]/.test(targetPath) || targetPath.startsWith("-")) {
+      throw new Error("project path must be an absolute directory");
+    }
+    const cleanName = typeof name === "string" && name.trim() ? argument(name, "project name").slice(0, 120) : undefined;
+    const cli = ["projects", "add", "--json", ...(cleanName ? [`--name=${cleanName}`] : []), "--", targetPath];
+    const res = await ipcOrEngineJson(
+      "projects/add",
+      { path: targetPath, ...(cleanName ? { name: cleanName } : {}) },
+      cli,
+      "adding project",
+    ) as Record<string, unknown>;
+    broadcastToWindows("projects-changed");
+    return res;
+  });
+  handle("projects-remove", async (_e, project: unknown) => {
+    const target = argument(project, "project");
+    const res = await ipcOrEngineJson(
+      "projects/remove",
+      { project: target },
+      ["projects", "remove", "--json", "--", target],
+      "removing project",
+    );
+    broadcastToWindows("projects-changed");
+    return res;
+  });
+  handle("projects-brief", (_e, project: unknown) => {
+    const target = argument(project, "project");
+    return ipcOrEngineJson(
+      "projects/brief",
+      { project: target },
+      ["projects", "brief", "--json", "--", target],
+      "project brief",
+    );
+  });
+  handle("projects-search", (_e, query: unknown, project?: unknown, limit?: unknown) => {
+    const q = argument(query, "search query");
+    const proj = typeof project === "string" && project.trim() ? argument(project, "project") : undefined;
+    const max = typeof limit === "number" && Number.isInteger(limit) && limit >= 1 && limit <= 50 ? limit : 15;
+    const cli = ["projects", "search", "--limit", String(max), "--json", ...(proj ? [`--project=${proj}`] : []), "--", q];
+    return ipcOrEngineJson(
+      "projects/search",
+      { query: q, ...(proj ? { project: proj } : {}), limit: max },
+      cli,
+      "searching projects",
+    );
+  });
+
+  // Sunday chat via Hermes ACP (`hermes -p sunday acp`).
+  handle("acp-status", () => acp.status());
+  handle("acp-start", () => acp.ensureStarted());
+  handle("acp-list-sessions", async (_e, cwd?: unknown, cursor?: unknown) => {
+    const validatedCwd = typeof cwd === "string" && cwd.trim() ? await resolveAllowedAcpCwd(cwd) : undefined;
+    const validatedCursor = typeof cursor === "string" && cursor.trim()
+      ? (() => {
+          const c = cursor.trim();
+          if (c.length > 512 || /[\r\n\0]/.test(c)) throw new Error("invalid session cursor");
+          return c;
+        })()
+      : undefined;
+    return acp.listSessions(validatedCwd, validatedCursor);
+  });
+  handle("acp-new-session", async (_e, cwd?: unknown) => {
+    const target = await resolveAllowedAcpCwd(cwd);
+    return acp.newSession(target);
+  });
+  handle("acp-load-session", async (_e, sessionId: unknown, cwd?: unknown) => {
+    const sid = argument(sessionId, "session id");
+    const target = await resolveAllowedAcpCwd(cwd);
+    return acp.loadSession(sid, target);
+  });
+  handle("acp-prompt", (_e, sessionId: unknown, prompt: unknown) => {
+    const sid = argument(sessionId, "session id");
+    const validated = validateAcpPrompt(prompt);
+    return acp.prompt(sid, validated);
+  });
+  handle("acp-cancel", (_e, sessionId: unknown) => {
+    acp.cancel(argument(sessionId, "session id"));
+  });
+  handle("acp-set-model", (_e, sessionId: unknown, modelId: unknown) =>
+    acp.setModel(argument(sessionId, "session id"), argument(modelId, "model id")),
+  );
+  handle("acp-set-mode", (_e, sessionId: unknown, modeId: unknown) =>
+    acp.setMode(argument(sessionId, "session id"), argument(modeId, "mode id")),
+  );
+  handle("acp-answer-permission", (_e, requestId: unknown, optionId: unknown) => {
+    const cleanOption = typeof optionId === "string" && optionId.trim() && optionId.trim().length <= 200 && !/[\r\n\0]/.test(optionId)
+      ? optionId.trim()
+      : null;
+    return acp.answerPermission(
+      argument(requestId, "permission request id"),
+      cleanOption,
+    );
+  });
+  handle("acp-global-cwd", () => sundayGlobalWorkspace());
+
   handle("coding-agents", async () => {
     if (await daemonSupports("agents/list")) return link!.request("agents/list", {});
     const [agents, connections] = await Promise.all([
@@ -1157,6 +1464,7 @@ app.on("window-all-closed", () => {
 app.on("before-quit", () => { quitting = true; });
 app.on("will-quit", () => {
   globalShortcut.unregisterAll();
+  acp.stop();
   link?.stop();
 });
 app.on("activate", showMain);

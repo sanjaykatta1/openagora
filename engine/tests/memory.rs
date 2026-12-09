@@ -841,6 +841,344 @@ fn sunday_keeps_what_it_remembers_and_a_digest_keeps_it_fresh() {
 }
 
 #[test]
+fn sunday_reads_gemini_codex_zst_and_tail_first_sessions() {
+    let mut env = Env::new();
+    env.env("GEMINI_CLI_HOME", "");
+    env.env("CODEX_HOME", "");
+
+    // Seed an archived Codex .jsonl.zst session.
+    const ZST_ROLLOUT: &[u8] = &[
+        40, 181, 47, 253, 4, 88, 125, 9, 0, 150, 19, 60, 34, 48, 107, 157, 3, 136, 81, 92, 191,
+        216, 46, 141, 231, 52, 170, 120, 23, 191, 67, 187, 18, 220, 217, 1, 180, 253, 255, 250,
+        255, 76, 56, 48, 128, 75, 225, 49, 0, 51, 0, 51, 0, 235, 79, 123, 35, 215, 31, 133, 18, 67,
+        227, 19, 185, 246, 58, 231, 193, 198, 188, 252, 92, 223, 200, 232, 39, 114, 132, 101, 89,
+        203, 178, 22, 198, 160, 97, 146, 133, 73, 2, 154, 165, 121, 174, 71, 167, 205, 235, 90,
+        191, 17, 16, 182, 227, 96, 51, 197, 220, 118, 115, 150, 31, 140, 188, 19, 64, 3, 81, 85,
+        213, 155, 31, 148, 214, 93, 120, 174, 71, 236, 233, 164, 208, 13, 122, 34, 143, 48, 98, 37,
+        186, 86, 28, 24, 147, 52, 63, 36, 139, 125, 32, 123, 6, 137, 24, 85, 97, 19, 231, 90, 169,
+        41, 114, 91, 159, 120, 144, 199, 113, 188, 132, 136, 181, 22, 228, 107, 208, 10, 228, 113,
+        28, 207, 245, 166, 226, 107, 79, 228, 17, 107, 141, 14, 67, 138, 81, 157, 190, 39, 114, 73,
+        82, 230, 72, 1, 136, 170, 122, 226, 181, 124, 150, 117, 39, 246, 8, 32, 109, 154, 130, 235,
+        90, 103, 83, 144, 129, 109, 196, 114, 209, 20, 207, 245, 68, 190, 144, 50, 175, 115, 166,
+        101, 10, 98, 231, 244, 219, 134, 93, 152, 63, 111, 128, 167, 22, 0, 36, 107, 6, 193, 136,
+        59, 216, 131, 147, 105, 17, 136, 216, 6, 67, 4, 215, 11, 140, 6, 148, 112, 52, 74, 67, 196,
+        83, 120, 8, 160, 99, 242, 205, 21, 164, 132, 197, 51, 244, 59, 67, 1, 215, 165, 11, 60,
+        100, 65, 128, 215, 171, 135, 129, 24, 199, 5, 117, 6, 192, 20, 215, 224,
+    ];
+    let codex_archived = env.home.join(".codex/archived_sessions");
+    fs::create_dir_all(&codex_archived).unwrap();
+    fs::write(
+        codex_archived.join("rollout-2026-10-12T10-00-00-codex-zst-1.jsonl.zst"),
+        ZST_ROLLOUT,
+    )
+    .unwrap();
+
+    // Seed a Gemini CLI session.
+    let gemini_chats = env.home.join(".gemini/tmp/shop-slug/chats");
+    fs::create_dir_all(&gemini_chats).unwrap();
+    fs::write(
+        env.home.join(".gemini/tmp/shop-slug/.project_root"),
+        "/tmp/shop\n",
+    )
+    .unwrap();
+    fs::write(
+        gemini_chats.join("session-2026-10-12T10-10-gem1.json"),
+        serde_json::to_string(&json!({
+            "sessionId": "gem-1",
+            "startTime": "2026-10-12T10:10:00Z",
+            "lastUpdated": "2026-10-12T10:15:00Z",
+            "summary": "Check billing bug",
+            "messages": [
+                {"type": "user", "timestamp": "2026-10-12T10:10:01Z", "content": "Why did billing fail?"},
+                {"type": "gemini", "timestamp": "2026-10-12T10:15:00Z", "content": "Zero amount check was inverted."}
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Seed a long Claude Code session to verify tail-first coding_session.
+    let claude_dir = env.home.join(".claude/projects/-tmp-shop");
+    fs::create_dir_all(&claude_dir).unwrap();
+    let mut long_lines = Vec::new();
+    for i in 0..24 {
+        let ts = format!("2026-10-12T10:20:{i:02}Z");
+        long_lines.push(json!({
+            "type": if i % 2 == 0 { "user" } else { "assistant" },
+            "cwd": "/tmp/shop",
+            "timestamp": ts,
+            "message": {"content": format!("msg-{i:02} {}", "z".repeat(3200))}
+        }));
+    }
+    write_lines(&claude_dir.join("long-session.jsonl"), &long_lines);
+
+    let mut sunday = McpClient::start(&env, "sunday", true);
+    let (_desktop, asked) = window_answering(
+        &env,
+        &[
+            ("Claude Code", "always"),
+            ("Codex", "always"),
+            ("Gemini CLI", "always"),
+        ],
+    );
+
+    let act = activity(&mut sunday, json!({"since": "2026-10-01"}));
+    assert!(act.contains("codex-zst-1"), "{act}");
+    assert!(act.contains("Fix checkout timeout"), "{act}");
+    assert!(act.contains("gem-1"), "{act}");
+    assert!(act.contains("Check billing bug"), "{act}");
+    assert_eq!(asked.lock().unwrap().len(), 3, "{asked:?}");
+
+    let (codex_full, err) = sunday.call(
+        "coding_session",
+        json!({"agent": "codex", "id": "codex-zst-1"}),
+        &mut no_questions,
+    );
+    assert!(!err, "{codex_full}");
+    assert!(
+        codex_full.contains("Increased timeout in src/app.rs."),
+        "{codex_full}"
+    );
+
+    let (gem_full, err) = sunday.call(
+        "coding_session",
+        json!({"agent": "gemini-cli", "id": "gem-1"}),
+        &mut no_questions,
+    );
+    assert!(!err, "{gem_full}");
+    assert!(
+        gem_full.contains("Zero amount check was inverted."),
+        "{gem_full}"
+    );
+
+    let (claude_tail, err) = sunday.call(
+        "coding_session",
+        json!({"agent": "claude-code", "id": "long-session"}),
+        &mut no_questions,
+    );
+    assert!(!err, "{claude_tail}");
+    assert!(
+        claude_tail.contains("earlier messages not shown"),
+        "{claude_tail}"
+    );
+    assert!(claude_tail.contains("msg-23"), "{claude_tail}");
+    assert!(!claude_tail.contains("msg-00"), "{claude_tail}");
+}
+
+#[test]
+fn sunday_uses_project_mcp_tools_and_daemon_ipc() {
+    let mut env = Env::new();
+    env.env("GEMINI_CLI_HOME", "");
+    env.env("CODEX_HOME", "");
+
+    let repo = env.home.join("demo-repo");
+    fs::create_dir_all(&repo).unwrap();
+    let run_git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}");
+    };
+    run_git(&["init", "-b", "main"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    run_git(&["config", "user.name", "Test"]);
+    fs::write(repo.join("README.md"), "# Demo\n").unwrap();
+    run_git(&["add", "README.md"]);
+    run_git(&["commit", "-m", "Add token validator"]);
+
+    let gem_chats = env.home.join(".gemini/tmp/demo/chats");
+    fs::create_dir_all(&gem_chats).unwrap();
+    fs::write(
+        env.home.join(".gemini/tmp/demo/.project_root"),
+        format!("{}\n", repo.display()),
+    )
+    .unwrap();
+    fs::write(
+        gem_chats.join("session-2026-10-12T11-00-gemproj.json"),
+        serde_json::to_string(&json!({
+            "sessionId": "gem-proj-1",
+            "startTime": "2026-10-12T11:00:00Z",
+            "lastUpdated": "2026-10-12T11:05:00Z",
+            "summary": "Harden token validator",
+            "messages": [
+                {"type": "user", "timestamp": "2026-10-12T11:00:05Z", "content": "Inspect signature check"},
+                {
+                    "type": "gemini",
+                    "timestamp": "2026-10-12T11:05:00Z",
+                    "content": "Verified constant-time compare in auth/verify.rs.",
+                    "toolCalls": [{"name": "read_file", "args": {"file_path": "auth/verify.rs"}, "status": "success"}]
+                }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut sunday = McpClient::start(&env, "sunday", true);
+    let (mut desktop, asked) = window_answering(&env, &[("Gemini CLI", "always")]);
+
+    // Daemon IPC: projects/add, projects/list, desk/add + desk/list + desk/remove.
+    let added = desktop.request("projects/add", json!({"path": repo.to_string_lossy()}));
+    assert_eq!(added["result"]["project"]["name"], "demo-repo", "{added}");
+    assert_eq!(added["result"]["project"]["pinned"], true, "{added}");
+
+    let listed = desktop.request("projects/list", json!({}));
+    assert_eq!(listed["result"]["projects"].as_array().unwrap().len(), 1);
+
+    let added_desk = desktop.request(
+        "desk/add",
+        json!({"kind": "text", "text": "trace line 42", "name": "trace.txt"}),
+    );
+    let desk_id = added_desk["result"]["id"].as_str().unwrap().to_string();
+    let desk_listed = desktop.request("desk/list", json!({}));
+    assert_eq!(desk_listed["result"]["items"][0]["id"], desk_id);
+    assert_eq!(
+        desk_listed["result"]["items"][0]["preview_text"],
+        "trace line 42"
+    );
+    let desk_rm = desktop.request("desk/remove", json!({"id": desk_id}));
+    assert_eq!(desk_rm["result"]["removed"], true);
+
+    // MCP: project_list, project_brief, project_search.
+    let (plist, err) = sunday.call("project_list", json!({}), &mut no_questions);
+    assert!(!err, "{plist}");
+    assert!(plist.contains("demo-repo"), "{plist}");
+
+    let (pbrief, err) = sunday.call(
+        "project_brief",
+        json!({"project": "demo-repo"}),
+        &mut no_questions,
+    );
+    assert!(!err, "{pbrief}");
+    assert!(pbrief.contains("Add token validator"), "{pbrief}");
+    assert!(pbrief.contains("gem-proj-1"), "{pbrief}");
+    assert_eq!(asked.lock().unwrap().len(), 1);
+
+    let (psearch, err) = sunday.call(
+        "project_search",
+        json!({"query": "constant-time", "project": "demo-repo"}),
+        &mut no_questions,
+    );
+    assert!(!err, "{psearch}");
+    assert!(psearch.contains("gem-proj-1"), "{psearch}");
+    assert!(psearch.contains("auth/verify.rs"), "{psearch}");
+}
+
+#[test]
+fn sunday_project_mcp_gates_unpermitted_repos_and_once_grants() {
+    let mut env = Env::new();
+    env.env("GEMINI_CLI_HOME", "");
+    env.env("CODEX_HOME", "");
+
+    let pinned_repo = env.home.join("pinned-repo");
+    let secret_repo = env.home.join("secret-repo");
+    fs::create_dir_all(&pinned_repo).unwrap();
+    fs::create_dir_all(&secret_repo).unwrap();
+
+    let claude_pinned = env.home.join(".claude/projects/-pinned");
+    fs::create_dir_all(&claude_pinned).unwrap();
+    fs::write(
+        claude_pinned.join("c-once.jsonl"),
+        [
+            json!({
+                "type": "user",
+                "cwd": pinned_repo.to_string_lossy(),
+                "timestamp": "2026-10-12T08:00:00Z",
+                "message": {"content": "OnceMarker investigate bug"}
+            }),
+            json!({
+                "type": "assistant",
+                "timestamp": "2026-10-12T08:01:00Z",
+                "message": {"content": [{"type": "text", "text": "OnceAnswer fixed bug"}]}
+            }),
+        ]
+        .iter()
+        .map(|v| v.to_string())
+        .collect::<Vec<_>>()
+        .join("\n"),
+    )
+    .unwrap();
+
+    let gem_secret = env.home.join(".gemini/tmp/secret/chats");
+    fs::create_dir_all(&gem_secret).unwrap();
+    fs::write(
+        env.home.join(".gemini/tmp/secret/.project_root"),
+        format!("{}\n", secret_repo.display()),
+    )
+    .unwrap();
+    fs::write(
+        gem_secret.join("session-2026-10-12T10-00-sec.json"),
+        serde_json::to_string(&json!({
+            "sessionId": "sec-1",
+            "startTime": "2026-10-12T10:00:00Z",
+            "lastUpdated": "2026-10-12T10:05:00Z",
+            "messages": [
+                {"type": "user", "content": "ConfidentialProjectToken"},
+                {"type": "gemini", "content": "Fixed secret token"}
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut sunday = McpClient::start(&env, "sunday", true);
+    let (mut desktop, asked) = window_answering(&env, &[("Claude Code", "once")]);
+
+    let added = desktop.request(
+        "projects/add",
+        json!({"path": pinned_repo.to_string_lossy()}),
+    );
+    assert_eq!(added["result"]["project"]["pinned"], true);
+
+    // Unpermitted secret-repo must NOT appear in project_list or resolve in project_brief.
+    let (plist, err) = sunday.call("project_list", json!({}), &mut no_questions);
+    assert!(!err, "{plist}");
+    assert!(plist.contains("pinned-repo"), "{plist}");
+    assert!(!plist.contains("secret-repo"), "{plist}");
+
+    let (secret_brief, is_err) = sunday.call(
+        "project_brief",
+        json!({"project": "secret-repo"}),
+        &mut no_questions,
+    );
+    assert!(
+        is_err,
+        "unpermitted unpinned repo must fail closed: {secret_brief}"
+    );
+    assert!(
+        asked.lock().unwrap().is_empty(),
+        "must not even prompt on unpermitted repo"
+    );
+
+    // Allow Claude Code "once" on pinned-repo -> brief includes it once, without persisting to sessions.db.
+    let (pbrief, err) = sunday.call(
+        "project_brief",
+        json!({"project": "pinned-repo"}),
+        &mut no_questions,
+    );
+    assert!(!err, "{pbrief}");
+    assert!(pbrief.contains("c-once"), "{pbrief}");
+    assert!(
+        pbrief.contains("Gemini CLI"),
+        "declined agent should be listed in skipped: {pbrief}"
+    );
+
+    let (psearch, err) = sunday.call(
+        "project_search",
+        json!({"query": "OnceMarker"}),
+        &mut no_questions,
+    );
+    assert!(!err, "{psearch}");
+    assert!(
+        !psearch.contains("c-once"),
+        "Allow once must NOT persist to sessions.db: {psearch}"
+    );
+}
+
+#[test]
 fn memory_wiki_installs_enables_disables_and_reenables_on_sunday_only() {
     let env = Env::new();
     env.install_hermes_by_hand();

@@ -10,6 +10,7 @@
 //! sign-in, `apps/server/src/mcp/toolkits/` for the tools, and
 //! `apps/server/src/http.ts` for uploads.
 
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -1158,6 +1159,248 @@ pub fn call_app_tool(
         .ok_or_else(|| anyhow!("OpenAgora isn't connected to {app} any more"))?;
     let client = Client::new(port, &connection.access_token);
     call_app_tool_with_client(paths, app, &client, tool, arguments)
+}
+
+/// T3 Code's local SQLite state database (`$T3_HOME/userdata/state.sqlite`, else
+/// `$HOME/.t3/userdata/state.sqlite`).
+pub fn offline_db(home: &Path) -> PathBuf {
+    std::env::var_os("T3_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".t3"))
+        .join("userdata")
+        .join("state.sqlite")
+}
+
+fn is_scratch_root(path: &str) -> bool {
+    path.trim_end_matches(['/', '\\']).ends_with("/.t3/scratch")
+        || path
+            .trim_end_matches(['/', '\\'])
+            .ends_with("\\.t3\\scratch")
+}
+
+fn open_offline(db: &Path) -> Result<rusqlite::Connection> {
+    use rusqlite::OpenFlags;
+    let conn = rusqlite::Connection::open_with_flags(
+        db,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.busy_timeout(Duration::from_secs(2))?;
+    Ok(conn)
+}
+
+/// Non-deleted T3 Code project workspace paths (skipping T3's scratch dir).
+pub fn offline_projects(home: &Path) -> Vec<String> {
+    let db = offline_db(home);
+    if !db.is_file() {
+        return Vec::new();
+    }
+    let Ok(conn) = open_offline(&db) else {
+        return Vec::new();
+    };
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT workspace_root FROM projection_projects \
+         WHERE deleted_at IS NULL ORDER BY updated_at DESC LIMIT 200",
+    ) else {
+        return Vec::new();
+    };
+    stmt.query_map([], |row| row.get::<_, String>(0))
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|p| !p.trim().is_empty() && !is_scratch_root(p))
+        .collect()
+}
+
+fn read_offline_threads(
+    db: &Path,
+    since: u64,
+    only_id: Option<&str>,
+    limit: usize,
+) -> Result<Vec<sessions::IndexedSession>> {
+    let conn = open_offline(db)?;
+    let exists = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'projection_threads'",
+            [],
+            |_| Ok(()),
+        )
+        .is_ok();
+    if !exists {
+        return Ok(Vec::new());
+    }
+    let mut meta = std::fs::metadata(db).ok();
+    let source_mtime = meta
+        .as_ref()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let source_size = meta.take().map(|m| m.len()).unwrap_or(0);
+    let source_path = db.to_string_lossy().into_owned();
+
+    let mut stmt = conn.prepare(
+        "SELECT t.thread_id, t.title, t.branch, t.worktree_path, t.created_at, t.updated_at, \
+         p.workspace_root, p.title \
+         FROM projection_threads t \
+         LEFT JOIN projection_projects p ON p.project_id = t.project_id \
+         WHERE t.deleted_at IS NULL AND (?1 IS NULL OR t.thread_id = ?1) \
+         ORDER BY t.updated_at DESC LIMIT ?2",
+    )?;
+    let rows = stmt.query_map(rusqlite::params![only_id, limit as i64], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, Option<String>>(2)?,
+            row.get::<_, Option<String>>(3)?,
+            row.get::<_, String>(4)?,
+            row.get::<_, String>(5)?,
+            row.get::<_, Option<String>>(6)?,
+            row.get::<_, Option<String>>(7)?,
+        ))
+    })?;
+
+    let mut msg_stmt = conn.prepare(
+        "SELECT role, text, created_at FROM projection_thread_messages \
+         WHERE thread_id = ?1 ORDER BY created_at, message_id",
+    )?;
+    let mut act_stmt = conn.prepare(
+        "SELECT kind, tone, summary, payload_json FROM projection_thread_activities \
+         WHERE thread_id = ?1 ORDER BY sequence, created_at LIMIT 200",
+    )?;
+
+    let mut out = Vec::new();
+    for row in rows.flatten() {
+        let (thread_id, title, branch, worktree_path, created_at, updated_at, workspace_root, _) =
+            row;
+        let started_at = sessions::parse_time(&created_at).unwrap_or(0);
+        let updated_ts = sessions::parse_time(&updated_at).unwrap_or(started_at);
+        if updated_ts < since {
+            continue;
+        }
+        let project = worktree_path
+            .as_deref()
+            .filter(|s| !s.trim().is_empty() && !is_scratch_root(s))
+            .map(str::to_string)
+            .or_else(|| {
+                workspace_root
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty() && !is_scratch_root(s))
+                    .map(str::to_string)
+            });
+
+        let mut turns = Vec::new();
+        if let Ok(msgs) = msg_stmt.query_map([&thread_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        }) {
+            for msg in msgs.flatten() {
+                let role = match msg.0.as_str() {
+                    "user" => sessions::Role::User,
+                    "assistant" => sessions::Role::Assistant,
+                    _ => continue,
+                };
+                let text = msg.1.trim();
+                if !text.is_empty() {
+                    sessions::push_turn(
+                        &mut turns,
+                        role,
+                        text.to_string(),
+                        sessions::parse_time(&msg.2),
+                    );
+                }
+            }
+        }
+
+        let mut touched_files = Vec::new();
+        let mut errors = Vec::new();
+        if let Ok(acts) = act_stmt.query_map([&thread_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        }) {
+            for (kind, tone, summary, payload_json) in acts.flatten() {
+                if let Ok(payload) = serde_json::from_str::<Value>(&payload_json) {
+                    sessions::extract_paths_from_value(&payload, &mut touched_files);
+                    if let Some(files) = payload["changedFiles"].as_array() {
+                        for f in files {
+                            if let Some(s) = f.as_str() {
+                                sessions::extract_paths_from_value(
+                                    &json!({"file_path": s}),
+                                    &mut touched_files,
+                                );
+                            } else if let Some(s) = f["path"].as_str() {
+                                sessions::extract_paths_from_value(
+                                    &json!({"file_path": s}),
+                                    &mut touched_files,
+                                );
+                            }
+                        }
+                    }
+                    if tone == "error" || payload["status"] == "error" || kind.contains("error") {
+                        let msg = payload["error"]
+                            .as_str()
+                            .or_else(|| payload["detail"].as_str())
+                            .unwrap_or(&summary);
+                        sessions::push_error(&mut errors, msg);
+                    }
+                }
+            }
+        }
+
+        let source_key = format!("t3code:{thread_id}");
+        out.push(sessions::IndexedSession {
+            session: sessions::Session {
+                id: thread_id,
+                title: (!title.trim().is_empty()).then_some(title),
+                project,
+                started_at,
+                updated_at: updated_ts,
+                turns,
+            },
+            agent: "t3code".into(),
+            source_key,
+            source_path: source_path.clone(),
+            source_mtime,
+            source_size,
+            branch: branch.filter(|b| !b.trim().is_empty()),
+            touched_files,
+            errors,
+        });
+    }
+    Ok(out)
+}
+
+/// Offline T3 Code sessions changed since `since`.
+pub fn offline_sessions(db: &Path, since: u64) -> Result<Vec<sessions::Session>> {
+    Ok(read_offline_threads(db, since, None, 100)?
+        .into_iter()
+        .map(|i| i.session)
+        .filter(|s| !s.turns.is_empty())
+        .collect())
+}
+
+/// One offline T3 Code session by thread id.
+pub fn offline_session(db: &Path, id: &str) -> Result<Option<sessions::Session>> {
+    Ok(read_offline_threads(db, 0, Some(id), 1)?
+        .into_iter()
+        .map(|i| i.session)
+        .next())
+}
+
+/// Recent offline T3 Code sessions with branch/file/error metadata for FTS5 indexing.
+pub fn offline_indexed_sessions(db: &Path) -> Result<Vec<sessions::IndexedSession>> {
+    Ok(read_offline_threads(db, 0, None, 400)?
+        .into_iter()
+        .filter(|i| !i.session.turns.is_empty())
+        .collect())
 }
 
 #[cfg(test)]

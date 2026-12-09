@@ -54,8 +54,8 @@ async function run() {
   await waitFor(() => daemon.connected(), 'the window to connect to the engine');
 
   // The Notes tab: its page belongs to OpenAgora's main process, drawn over
-  // the main window where the tab shows. (Sunday's home shows first.)
-  await page.locator('webview').first().waitFor({ state: 'attached' });
+  // the main window where the tab shows. (Sunday's native chat shows first.)
+  await page.locator('.chat-shell').waitFor();
   daemon.send({ method: 'app/open', params: { id: 'notes' } });
   await page.getByRole('button', { name: 'Web notes', exact: true }).waitFor();
   await waitFor(async () => (await tabs(app)).some((t) => t.id === 'notes' && t.visible && t.inMain), 'the Notes page in the main window');

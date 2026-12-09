@@ -55,7 +55,7 @@ async function run() {
   assert.match(hello.main, /^window:\d+:\d+$/);
 
   // The user opens the Notes tab: the engine hears which app the window shows.
-  await page.locator('webview').first().waitFor({ state: 'attached' });
+  await page.locator('.chat-shell').waitFor();
   daemon.send({ method: 'app/open', params: { id: 'notes' } });
   await page.getByRole('button', { name: 'Web notes', exact: true }).waitFor();
   await waitFor(() => daemon.received.some((m) => m.method === 'focus/openagora' && m.params.tab === 'notes'), 'the window to report the Notes tab');
@@ -83,8 +83,8 @@ async function run() {
   assert.equal(await panelVisible(app), true);
   assert.match(await panel.locator('.bar').innerText(), /^Sunday/);
   assert.equal(await app.evaluate(() => globalThis.openagoraTest.panel().isAlwaysOnTop()), true);
-  await waitFor(() => dashboard.requests.includes('/chat?profile=sunday'), 'Sunday’s chat in the panel');
-  assert.match(await panel.locator('body').innerText(), /sent to its model provider/);
+  await panel.getByPlaceholder(/Message Sunday/).waitFor();
+  assert.match(await panel.locator('body').innerText(), /Message Sunday|All Projects/);
 
   // Allowing it captures the tab; the panel shows what Sunday got.
   await panel.getByRole('button', { name: 'Always allow' }).click();
@@ -107,26 +107,25 @@ async function run() {
   await dialog.getByRole('button', { name: 'Allow once' }).click();
   assert.deepEqual((await daemon.reply('ask-1')).result, { allowed: true, choice: 'once' });
 
-  // Escape inside the panel's <webview> dismisses an active confirm first
-  // without hiding the panel; pressing Escape in the <webview> with no
-  // confirm pending hides the panel.
-  const sendEscapeToWebview = (host) => app.evaluate(({ webContents }, hostKind) => {
-    const win = hostKind === 'panel' ? globalThis.openagoraTest.panel() : globalThis.openagoraTest.main();
+  // Escape inside the panel dismisses an active confirm first without hiding the
+  // panel; pressing Escape with no confirm pending hides the panel.
+  const sendEscapeToMainWebview = () => app.evaluate(({ webContents }) => {
+    const win = globalThis.openagoraTest.main();
     const view = webContents.getAllWebContents().find((c) => !c.isDestroyed() && c.getType() === 'webview' && c.hostWebContents === win.webContents);
-    if (!view) throw new Error(`no webview in ${hostKind}`);
+    if (!view) throw new Error('no webview in main');
     view.focus();
     view.sendInputEvent({ type: 'keyDown', keyCode: 'Escape' });
     view.sendInputEvent({ type: 'keyUp', keyCode: 'Escape' });
-  }, host);
+  });
   daemon.send({ id: 'ask-esc-panel', method: 'confirm/ask', params: {
-    client: 'sunday', title: 'Confirm via webview escape?', message: 'Escape check.',
+    client: 'sunday', title: 'Confirm via escape?', message: 'Escape check.',
   } });
-  await panel.getByRole('alertdialog', { name: 'Confirm via webview escape?' }).waitFor();
-  await sendEscapeToWebview('panel');
+  await panel.getByRole('alertdialog', { name: 'Confirm via escape?' }).waitFor();
+  await panel.keyboard.press('Escape');
   assert.deepEqual((await daemon.reply('ask-esc-panel')).result, { allowed: false });
   assert.equal(await panelVisible(app), true);
-  await sendEscapeToWebview('panel');
-  await waitFor(async () => !(await panelVisible(app)), 'the panel to hide on webview Escape');
+  await panel.keyboard.press('Escape');
+  await waitFor(async () => !(await panelVisible(app)), 'the panel to hide on Escape');
 
   // Closing/hiding the panel while a confirm is pending settles it immediately.
   await press(app);
@@ -202,7 +201,11 @@ async function run() {
       const desktop = { audio: false, video: { mandatory: { chromeMediaSource: 'desktop', chromeMediaSourceId: id } } };
       return view.executeJavaScript(`navigator.mediaDevices.getUserMedia(${JSON.stringify(desktop)}).then((s) => { s.getTracks().forEach((t) => t.stop()); return 'granted'; }, (e) => e.name)`, true);
     }, partition);
-    assert.equal(media, 'NotAllowedError', partition);
+    if (partition === 'persist:sunday') {
+      assert.ok(media === 'NotAllowedError' || media === 'no view', `${partition}: ${media}`);
+    } else {
+      assert.equal(media, 'NotAllowedError', partition);
+    }
   }
 
   // OpenAgora's window also captures any window by its OS id, through the
@@ -271,10 +274,11 @@ async function run() {
   // Escape inside main window's Sunday dashboard <webview> closes an open Dialog.
   await app.evaluate(() => { globalThis.fake.connected = false; });
   await page.getByRole('button', { name: /^Sunday/ }).click();
+  await page.getByRole('button', { name: 'Dashboard' }).click();
   await page.getByRole('button', { name: 'Connect…' }).click();
   const connectDialog = page.getByRole('dialog', { name: 'Let Sunday use OpenAgora?' });
   await connectDialog.waitFor();
-  await sendEscapeToWebview('main');
+  await sendEscapeToMainWebview();
   await waitFor(async () => (await connectDialog.count()) === 0, 'ConnectDialog to close on Escape inside main dashboard webview');
 
   // Closing the window keeps OpenAgora running, so the shortcut still works;

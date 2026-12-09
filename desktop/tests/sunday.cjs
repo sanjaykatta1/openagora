@@ -105,8 +105,10 @@ async function freshUser(dashboard) {
   assert.deepEqual(session.errors, []);
   await app.close();
 
-  // After a restart Sunday is still the home screen.
+  // After a restart Sunday opens native chat on All Projects, with Dashboard available.
   session = await launch({ directory, fake: freshFakeState({ present: true, setup: 'ready', installed: true, running: true, pid: 7, dashboardUrl: dashboard.url }) });
+  await session.page.locator('.chat-shell').waitFor();
+  await session.page.getByRole('button', { name: 'Dashboard', exact: true }).click();
   await dashboardBar(session.page).waitFor();
   await waitFor(() => dashboard.requests.filter((r) => r === '/?profile=sunday').length > 0, 'the dashboard home');
   await session.app.close();
@@ -130,12 +132,13 @@ async function existingHermesUser(dashboard) {
   await page.getByRole('radio', { name: 'Bring my Hermes setup' }).check();
   await page.getByRole('checkbox', { name: 'Include messaging bots' }).check();
   await page.getByRole('button', { name: 'Set up Sunday' }).click();
-  await waitFor(() => dashboard.requests.length > 0, 'Sunday’s dashboard');
+  await page.locator('.chat-shell').waitFor();
   const calls = await fakeCalls(app);
   assert.deepEqual(calls, [['update-app', 'hermes'], ['sunday-setup', 'clone-channels'], ['start', 'hermes']]);
   assert.equal(calls.some((c) => c[0] === 'install'), false);
-  // A copied setup already has a model, so the dashboard opens at its home.
-  assert.equal(dashboard.requests.at(-1), '/?profile=sunday');
+  // A copied setup already has a model, so native chat opens first; Dashboard stays one click away.
+  await page.getByRole('button', { name: 'Dashboard', exact: true }).click();
+  await waitFor(() => dashboard.requests.at(-1) === '/?profile=sunday', 'Sunday’s dashboard home');
   assert.deepEqual(session.errors, []);
   await app.close();
 

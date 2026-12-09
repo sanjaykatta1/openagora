@@ -28,7 +28,15 @@ async function readLog(id: string): Promise<string> {
   return (result ? (result.ok ? result.stdout : result.stderr) : "") || "The log is empty.";
 }
 
-export function AppTab({ app, visible }: { app: App; visible: boolean }) {
+export function AppTab({
+  app,
+  visible,
+  onSplitSunday,
+}: {
+  app: App;
+  visible: boolean;
+  onSplitSunday?: () => void;
+}) {
   const host = useRef<HTMLDivElement | null>(null);
   const [src] = useState(() => entryUrl(app));
   const [failure, setFailure] = useState<string | null>(null);
@@ -93,6 +101,7 @@ export function AppTab({ app, visible }: { app: App; visible: boolean }) {
       <div className="bar">
         <span>{app.name}</span>
         <span className="bar-actions">
+          {onSplitSunday && <button type="button" className="btn ghost" onClick={onSplitSunday}>Split with Sunday</button>}
           <button className="btn ghost" onClick={reload}>Reload</button>
           {popped
             ? <button className="btn ghost" onClick={() => void tabs?.bringBack(app.id)}>Bring back</button>

@@ -184,7 +184,15 @@ interface WebviewElement extends HTMLElement {
 }
 
 /** Hermes's dashboard for Sunday's profile. */
-export const SundayDashboard = memo(function SundayDashboard(props: { status: SundayStatus; visible: boolean; route: string; routeSeq?: number; busy?: string; onConnect: () => void }) {
+export const SundayDashboard = memo(function SundayDashboard(props: {
+  status: SundayStatus;
+  visible: boolean;
+  route: string;
+  routeSeq?: number;
+  busy?: string;
+  onConnect: () => void;
+  onBackToChat?: () => void;
+}) {
   const { status } = props;
   const ref = useRef<WebviewElement | null>(null);
   const [src] = useState(() => dashboardUrl(status.url!, props.route, status.profile));
@@ -262,6 +270,9 @@ export const SundayDashboard = memo(function SundayDashboard(props: { status: Su
       <div className="bar">
         <span>Sunday</span>
         <span className="bar-actions">
+          {props.onBackToChat && (
+            <button type="button" className="btn ghost" onClick={props.onBackToChat}>← Sunday Chat</button>
+          )}
           <button className="btn ghost" onClick={reload}>Reload</button>
           <button className="btn ghost" onClick={() => void bridge?.openExternal(dashboardUrl(status.url!, props.route, status.profile))}>Open in browser</button>
         </span>

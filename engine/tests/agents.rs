@@ -59,13 +59,13 @@ fn snapshot(dir: &Path, skip: &[&Path]) -> BTreeMap<PathBuf, Vec<u8>> {
 
 #[test]
 fn coding_agents_are_set_up_only_with_their_own_commands_and_only_when_asked() {
-    let (env, calls_file) = with_agents(&["claude", "codex", "opencode"]);
+    let (env, calls_file) = with_agents(&["claude", "codex", "gemini", "opencode"]);
     let engine = env.data.join("bin/openagora");
 
-    // All three are found, none set up yet; each shows the exact command
+    // All four are found, none set up yet; each shows the exact command
     // OpenAgora would run.
     let listed = env.json(&["agents", "list", "--json"]);
-    for id in ["claude-code", "codex", "opencode"] {
+    for id in ["claude-code", "codex", "gemini-cli", "opencode"] {
         assert_eq!(agent(&listed, id)["installed"], true, "{id}");
         assert_eq!(agent(&listed, id)["set_up"], false, "{id}");
     }
@@ -98,7 +98,7 @@ fn coding_agents_are_set_up_only_with_their_own_commands_and_only_when_asked() {
 
     // With it, OpenAgora runs each agent's own command, and touches nothing
     // else of the agent's: only the stand-in's own record changes.
-    for id in ["claude-code", "codex", "opencode"] {
+    for id in ["claude-code", "codex", "gemini-cli", "opencode"] {
         env.ok(&["agents", "setup", id, "--yes"]);
     }
     let recorded = calls(&calls_file);
@@ -111,6 +111,10 @@ fn coding_agents_are_set_up_only_with_their_own_commands_and_only_when_asked() {
                 "claude mcp add --scope user --transport stdio openagora -- {server} claude-code"
             ),
             &format!("codex mcp add openagora -- {server} codex"),
+            &format!(
+                "gemini mcp add --scope user openagora {} -- mcp --client gemini-cli",
+                engine.display()
+            ),
             &format!("opencode mcp add openagora -- {server} opencode"),
         ]
     );
@@ -152,26 +156,27 @@ fn coding_agents_are_set_up_only_with_their_own_commands_and_only_when_asked() {
         .map(|(path, _)| path)
         .collect();
     assert!(
-        changed.iter().all(|p| p
-            .strip_prefix(&env.home)
-            .unwrap()
-            .to_string_lossy()
-            .starts_with(".fake-")),
+        changed.iter().all(|p| {
+            let rel = p.strip_prefix(&env.home).unwrap().to_string_lossy();
+            rel.starts_with(".fake-") || rel == ".gemini/settings.json"
+        }),
         "{changed:?}"
     );
     let listed = env.json(&["agents", "list", "--json"]);
-    for id in ["claude-code", "codex", "opencode"] {
+    for id in ["claude-code", "codex", "gemini-cli", "opencode"] {
         assert_eq!(agent(&listed, id)["set_up"], true, "{id}");
     }
 
     // Removing goes through the agent's own command too; OpenCode has none,
     // so OpenAgora says how, and changes nothing.
     env.ok(&["agents", "remove", "claude-code", "--yes"]);
+    env.ok(&["agents", "remove", "gemini-cli", "--yes"]);
     let recorded = calls(&calls_file);
     for removal in [
         "claude mcp remove openagora --scope user",
         "claude plugin uninstall openagora@openagora --scope user",
         "claude plugin marketplace remove openagora --scope user",
+        "gemini mcp remove --scope user openagora",
     ] {
         assert!(
             recorded.iter().any(|c| c == removal),
@@ -184,6 +189,7 @@ fn coding_agents_are_set_up_only_with_their_own_commands_and_only_when_asked() {
     assert!(common::stderr(&opencode).contains("opencode.json"));
     let listed = env.json(&["agents", "list", "--json"]);
     assert_eq!(agent(&listed, "claude-code")["set_up"], false);
+    assert_eq!(agent(&listed, "gemini-cli")["set_up"], false);
     assert_eq!(agent(&listed, "opencode")["set_up"], true);
 
     // Every setup and removal is in the audit log.
@@ -201,8 +207,10 @@ fn coding_agents_are_set_up_only_with_their_own_commands_and_only_when_asked() {
     for expected in [
         "agent_setup:claude-code",
         "agent_setup:codex",
+        "agent_setup:gemini-cli",
         "agent_setup:opencode",
         "agent_remove:claude-code",
+        "agent_remove:gemini-cli",
     ] {
         assert!(
             actions.iter().any(|a| a == expected),

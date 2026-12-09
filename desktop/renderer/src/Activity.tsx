@@ -7,7 +7,8 @@ import { useEngine } from "./ui";
 
 const WHO: Record<string, string> = {
   sunday: "Sunday", user: "You", openagora: "OpenAgora",
-  "claude-code": "Claude Code", codex: "Codex", opencode: "OpenCode",
+  "claude-code": "Claude Code", codex: "Codex", "gemini-cli": "Gemini CLI", opencode: "OpenCode",
+  t3code: "T3 Code",
 };
 
 const WHAT: Record<string, string> = {

@@ -132,6 +132,10 @@ export function Dialog(props: { title: string; label?: string; alert?: boolean; 
   );
 }
 
+/** The most the desk takes in one file, and in one go (the engine checks too). */
+export const DESK_MAX_BYTES = 20 * 1024 * 1024;
+export const DESK_MAX_FILES = 10;
+
 /** Commands, exactly as they will run. */
 export const Commands = ({ lines }: { lines: string[] }) => <pre className="code">{lines.join("\n")}</pre>;
 

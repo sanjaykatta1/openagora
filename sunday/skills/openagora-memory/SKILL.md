@@ -1,6 +1,6 @@
 ---
 name: openagora-memory
-description: "Recall the user's coding-agent sessions via OpenAgora (Claude Code, Codex, OpenCode, T3 Code) and remember their decisions across apps and sessions."
+description: "Recall the user's coding-agent sessions via OpenAgora (Claude Code, Codex, Gemini CLI, OpenCode, T3 Code) and remember their decisions across apps and sessions."
 version: 1.1.0
 author: OpenAgora
 license: MIT
@@ -22,8 +22,11 @@ Your tools on the `openagora` MCP server (`mcp__openagora__<tool>` in Hermes; wh
 
 | Tool | Use it to |
 |---|---|
-| `coding_activity` | list the user's sessions in Claude Code, Codex, OpenCode and T3 Code since a time ("today", "yesterday", a date or a time): project, when, what they asked, the last answer |
-| `coding_session` | read one session in full: every prompt and the agent's answers |
+| `coding_activity` | list the user's sessions in Claude Code, Codex, Gemini CLI, OpenCode and T3 Code since a time ("today", "yesterday", a date or a time): project, when, what they asked, the last answer |
+| `coding_session` | read one session in full (tail-first so latest messages fit): prompts and the agent's answers |
+| `project_list` | list canonical projects (pinned folders + auto-discovered repos with git worktrees merged) |
+| `project_brief` | inspect one project's git branch, dirty working tree, recent commits, CLAUDE.md/AGENTS.md/README excerpts, and recent sessions |
+| `project_search` | search indexed coding sessions (prompts, touched files, branches, errors) and git commits |
 
 OpenAgora asks the user, in its own window, before you read an agent's
 sessions, unless they always allow it. If they say no, don't ask again unless

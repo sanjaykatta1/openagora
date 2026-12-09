@@ -364,6 +364,7 @@ fn connecting_sunday_uses_hermess_own_config_command_on_sundays_profile_only() {
         ("openagora-desk", "capture_window"),
         ("openagora-handoff", "send_to"),
         ("openagora-memory", "coding_activity"),
+        ("openagora-projects", "project_list"),
     ] {
         let text =
             std::fs::read_to_string(skills.join(format!("openagora/{name}/SKILL.md"))).unwrap();

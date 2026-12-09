@@ -79,6 +79,7 @@ pub fn client_name(id: &str) -> String {
         "sunday" => "Sunday".into(),
         "claude-code" => "Claude Code".into(),
         "codex" => "Codex".into(),
+        "gemini-cli" => "Gemini CLI".into(),
         "opencode" => "OpenCode".into(),
         "t3code" => "T3 Code".into(),
         other => other.into(),
@@ -263,9 +264,117 @@ impl Gateway {
             "shortcut/pressed" => Some(Ok(self.shortcut_pressed())),
             "shortcut/capture" => Some(self.shortcut_capture(params)),
             "desk/add" => Some(self.desk_add(params)),
+            "desk/list" => Some(self.ipc_desk_list()),
+            "desk/remove" => Some(self.ipc_desk_remove(params)),
+            "projects/list" => Some(
+                crate::projects::list(&self.paths)
+                    .map(|projects| json!({ "projects": projects }))
+                    .map_err(|e| format!("{e:#}")),
+            ),
+            "projects/add" => {
+                let Some(path) = params["path"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return Some(Err("path is required".into()));
+                };
+                let name = params["name"].as_str();
+                Some(
+                    crate::projects::add(&self.paths, std::path::Path::new(path), name)
+                        .map(|project| json!({ "project": project }))
+                        .map_err(|e| format!("{e:#}")),
+                )
+            }
+            "projects/remove" => {
+                let Some(project) = params["project"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return Some(Err("project is required".into()));
+                };
+                Some(
+                    crate::projects::remove(&self.paths, project)
+                        .map(|removed| json!({ "removed": removed }))
+                        .map_err(|e| format!("{e:#}")),
+                )
+            }
+            "projects/brief" => {
+                let Some(project) = params["project"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return Some(Err("project is required".into()));
+                };
+                Some(
+                    crate::projects::brief(&self.paths, project)
+                        .map(|brief| json!({ "brief": brief }))
+                        .map_err(|e| format!("{e:#}")),
+                )
+            }
+            "projects/search" => {
+                let query = params["query"].as_str().unwrap_or("");
+                let project = params["project"].as_str();
+                let limit = params["limit"].as_u64().unwrap_or(15) as usize;
+                Some(
+                    crate::projects::search(&self.paths, query, project, limit)
+                        .map(|results| json!({ "results": results }))
+                        .map_err(|e| format!("{e:#}")),
+                )
+            }
             "connections/connect" => Some(self.connect_app(params)),
             _ => self.handle_rpc(method, params),
         }
+    }
+
+    fn ipc_desk_list(&self) -> Result<Value, String> {
+        use base64::Engine as _;
+        let items = crate::desk::list(&self.paths).map_err(|e| format!("{e:#}"))?;
+        let mut serialized = Vec::with_capacity(items.len());
+        for item in items {
+            let mut val = serde_json::to_value(&item).map_err(|e| format!("{e:#}"))?;
+            if let Value::Object(ref mut map) = val {
+                match item.kind {
+                    crate::desk::Kind::Text | crate::desk::Kind::Link => {
+                        if let Ok(bytes) = crate::desk::payload(&self.paths, &item) {
+                            if let Ok(s) = String::from_utf8(bytes) {
+                                let preview: String = s.trim().chars().take(200).collect();
+                                map.insert("preview_text".into(), json!(preview));
+                            }
+                        }
+                    }
+                    crate::desk::Kind::Screenshot | crate::desk::Kind::Image => {
+                        if item.size <= 4 * 1024 * 1024 {
+                            if let Ok(bytes) = crate::desk::payload(&self.paths, &item) {
+                                let encoded =
+                                    base64::engine::general_purpose::STANDARD.encode(bytes);
+                                map.insert(
+                                    "preview_data_url".into(),
+                                    json!(format!("data:{};base64,{encoded}", item.mime)),
+                                );
+                            }
+                        }
+                    }
+                    crate::desk::Kind::File => {}
+                }
+            }
+            serialized.push(val);
+        }
+        Ok(json!({ "items": serialized }))
+    }
+
+    fn ipc_desk_remove(&self, params: &Value) -> Result<Value, String> {
+        let Some(id) = params["id"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Err("id is required".into());
+        };
+        let removed = crate::desk::remove(&self.paths, id).map_err(|e| format!("{e:#}"))?;
+        Ok(json!({ "removed": removed }))
     }
 
     /// A notification from OpenAgora's window.
@@ -420,6 +529,7 @@ impl Handler for Gateway {
                 .chain(crate::history::tools())
                 .chain(crate::handoff::sunday_tools())
                 .chain(crate::sessions::tools())
+                .chain(crate::projects::tools())
                 .chain(self.passthrough_tools())
                 .collect(),
             // A coding agent reads only what it was sent.
@@ -439,6 +549,9 @@ impl Handler for Gateway {
             return Some(result);
         }
         if let Some(result) = self.call_sessions_tool(client, name, arguments) {
+            return Some(result);
+        }
+        if let Some(result) = self.call_projects_tool(client, name, arguments) {
             return Some(result);
         }
         if let Some(result) = self.call_passthrough(client, name, arguments) {

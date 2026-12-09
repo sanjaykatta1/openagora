@@ -78,6 +78,16 @@ pub fn serve(paths: Paths, catalog: Option<PathBuf>) -> Result<()> {
             }
         }
     });
+    // Push catalog, Sunday and background changes to capability-aware desktops
+    // without spawning CLI subprocesses on polling timers.
+    let monitor = Arc::clone(&gateway);
+    std::thread::spawn(move || {
+        let mut snapshot = None;
+        loop {
+            crate::daemon_rpc::poll_state_changes(&monitor, &mut snapshot);
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        }
+    });
     for connection in listener.incoming() {
         match connection {
             Ok(stream) => {

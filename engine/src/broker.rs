@@ -8,7 +8,11 @@
 //! <data>/broker/never.toml   the user's additions to the never-capture list
 //! ```
 
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::SystemTime;
 
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
@@ -18,6 +22,30 @@ use crate::state;
 
 /// The built-in never-capture list.
 const BUILT_IN: &str = include_str!("never_capture.toml");
+
+static BUILT_IN_RULES: OnceLock<Vec<Rule>> = OnceLock::new();
+static BUILT_IN_COMPILED: OnceLock<Vec<CompiledRule>> = OnceLock::new();
+static USER_RULES_CACHE: Mutex<Option<BTreeMap<PathBuf, CachedUserRules>>> = Mutex::new(None);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+#[derive(Clone)]
+struct CachedUserRules {
+    stamp: Option<FileStamp>,
+    rules: Arc<Vec<Rule>>,
+}
+
+struct CompiledRule {
+    name: String,
+    apps: Vec<String>,
+    titles: Vec<String>,
+}
 
 /// The type family of screenshots and images.
 pub const IMAGES: &str = "image/*";
@@ -115,25 +143,79 @@ fn normalize(name: &str) -> String {
     }
 }
 
+struct NormalizedSource {
+    app: String,
+    key: String,
+    exe: Option<String>,
+    title: Option<String>,
+}
+
+impl NormalizedSource {
+    fn from_source(source: &Source) -> Self {
+        Self {
+            app: normalize(source.app),
+            key: source.key.trim().to_lowercase(),
+            exe: source
+                .exe
+                .and_then(|e| e.rsplit(['/', '\\']).next())
+                .map(str::to_lowercase),
+            title: source.title.map(str::to_lowercase),
+        }
+    }
+}
+
+impl CompiledRule {
+    fn from_rule(rule: &Rule) -> Self {
+        Self {
+            name: rule.name.clone(),
+            apps: rule
+                .apps
+                .iter()
+                .map(|a| normalize(a))
+                .filter(|a| !a.is_empty())
+                .collect(),
+            titles: rule
+                .titles
+                .iter()
+                .map(|w| w.trim().to_lowercase())
+                .filter(|w| !w.is_empty())
+                .collect(),
+        }
+    }
+
+    fn matches_normalized(&self, source: &NormalizedSource) -> bool {
+        let tab_id = source.key.strip_prefix("openagora:");
+        let by_app = self.apps.iter().any(|a| {
+            a == &source.app
+                || a == &source.key
+                || tab_id == Some(a.as_str())
+                || a.strip_prefix("openagora:") == Some(source.key.as_str())
+                || source.exe.as_deref() == Some(a.as_str())
+        });
+        let by_title = source
+            .title
+            .as_deref()
+            .is_some_and(|title| self.titles.iter().any(|w| title.contains(w)));
+        by_app || by_title
+    }
+}
+
 impl Rule {
     pub fn matches(&self, source: &Source) -> bool {
-        let app = normalize(source.app);
-        let key = source.key.trim().to_lowercase();
-        let tab_id = key.strip_prefix("openagora:");
-        let exe = source
-            .exe
-            .and_then(|e| e.rsplit(['/', '\\']).next())
-            .map(str::to_lowercase);
+        self.matches_normalized(&NormalizedSource::from_source(source))
+    }
+
+    fn matches_normalized(&self, source: &NormalizedSource) -> bool {
+        let tab_id = source.key.strip_prefix("openagora:");
         let by_app = self.apps.iter().map(|a| normalize(a)).any(|a| {
             !a.is_empty()
-                && (a == app
-                    || a == key
+                && (a == source.app
+                    || a == source.key
                     || tab_id == Some(a.as_str())
-                    || a.strip_prefix("openagora:") == Some(key.as_str())
-                    || exe.as_deref() == Some(a.as_str()))
+                    || a.strip_prefix("openagora:") == Some(source.key.as_str())
+                    || source.exe.as_deref() == Some(a.as_str()))
         });
-        let by_title = source.title.is_some_and(|title| {
-            let title = title.to_lowercase();
+        let by_title = source.title.as_deref().is_some_and(|title| {
             self.titles
                 .iter()
                 .map(|w| w.trim().to_lowercase())
@@ -143,25 +225,101 @@ impl Rule {
     }
 }
 
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    let ino = {
+        use std::os::unix::fs::MetadataExt;
+        meta.ino()
+    };
+    Some(FileStamp {
+        len: meta.len(),
+        modified: meta.modified().ok(),
+        #[cfg(unix)]
+        ino,
+    })
+}
+
+fn cached_user_rules(paths: &Paths) -> Result<Arc<Vec<Rule>>> {
+    let file = never_file(paths);
+    let stamp = file_stamp(&file);
+    {
+        let cache = USER_RULES_CACHE.lock().unwrap();
+        if let Some(map) = cache.as_ref()
+            && let Some(entry) = map.get(&file)
+            && entry.stamp == stamp
+        {
+            return Ok(Arc::clone(&entry.rules));
+        }
+    }
+    let rules = Arc::new(state::read::<Rules>(&file)?.unwrap_or_default().rules);
+    let stamp_after = file_stamp(&file);
+    let mut cache = USER_RULES_CACHE.lock().unwrap();
+    let map = cache.get_or_insert_with(BTreeMap::new);
+    if stamp_after == stamp {
+        map.insert(
+            file,
+            CachedUserRules {
+                stamp: stamp_after,
+                rules: Arc::clone(&rules),
+            },
+        );
+    }
+    Ok(rules)
+}
+
+fn update_user_rules_cache(file: PathBuf, rules: &[Rule]) {
+    let stamp = file_stamp(&file);
+    let mut cache = USER_RULES_CACHE.lock().unwrap();
+    let map = cache.get_or_insert_with(BTreeMap::new);
+    map.insert(
+        file,
+        CachedUserRules {
+            stamp,
+            rules: Arc::new(rules.to_vec()),
+        },
+    );
+}
+
+pub fn built_in_rules() -> &'static [Rule] {
+    BUILT_IN_RULES.get_or_init(|| {
+        toml::from_str::<Rules>(BUILT_IN)
+            .expect("the built-in never-capture list is valid TOML")
+            .rules
+    })
+}
+
+fn built_in_compiled() -> &'static [CompiledRule] {
+    BUILT_IN_COMPILED.get_or_init(|| {
+        built_in_rules()
+            .iter()
+            .map(CompiledRule::from_rule)
+            .collect()
+    })
+}
+
 pub fn built_in() -> Vec<Rule> {
-    toml::from_str::<Rules>(BUILT_IN)
-        .expect("the built-in never-capture list is valid TOML")
-        .rules
+    built_in_rules().to_vec()
 }
 
 pub fn user_rules(paths: &Paths) -> Result<Vec<Rule>> {
-    Ok(state::read::<Rules>(&never_file(paths))?
-        .unwrap_or_default()
-        .rules)
+    Ok((*cached_user_rules(paths)?).clone())
 }
 
 /// The never-capture rule that covers this source, if any.
 pub fn never(paths: &Paths, source: &Source) -> Result<Option<String>> {
-    let rules = built_in().into_iter().chain(user_rules(paths)?);
-    Ok(rules
-        .into_iter()
-        .find(|r| r.matches(source))
-        .map(|r| r.name))
+    let norm = NormalizedSource::from_source(source);
+    if let Some(rule) = built_in_compiled()
+        .iter()
+        .find(|r| r.matches_normalized(&norm))
+    {
+        return Ok(Some(rule.name.clone()));
+    }
+    let user = cached_user_rules(paths)?;
+    Ok(user
+        .iter()
+        .find(|r| r.matches_normalized(&norm))
+        .map(|r| r.name.clone()))
 }
 
 /// Adds the user's own rule. A rule with the same name is replaced.
@@ -177,26 +335,31 @@ pub fn add_rule(paths: &Paths, rule: Rule) -> Result<()> {
     {
         bail!("a never-capture rule needs an app or words in a window title");
     }
-    let _guard = state::lock(&never_file(paths).with_extension("toml.lock"))?;
-    let mut rules = state::read::<Rules>(&never_file(paths))?.unwrap_or_default();
+    let file = never_file(paths);
+    let _guard = state::lock(&file.with_extension("toml.lock"))?;
+    let mut rules = state::read::<Rules>(&file)?.unwrap_or_default();
     rules.rules.retain(|r| r.name != rule.name);
     rules.rules.push(rule);
-    state::write(&never_file(paths), &rules)
+    state::write(&file, &rules)?;
+    update_user_rules_cache(file, &rules.rules);
+    Ok(())
 }
 
 /// Removes one of the user's own rules. Built-in rules can't be removed.
 pub fn remove_rule(paths: &Paths, name: &str) -> Result<bool> {
-    let _guard = state::lock(&never_file(paths).with_extension("toml.lock"))?;
-    let mut rules = state::read::<Rules>(&never_file(paths))?.unwrap_or_default();
+    let file = never_file(paths);
+    let _guard = state::lock(&file.with_extension("toml.lock"))?;
+    let mut rules = state::read::<Rules>(&file)?.unwrap_or_default();
     let before = rules.rules.len();
     rules.rules.retain(|r| r.name != name);
     if rules.rules.len() == before {
-        if built_in().iter().any(|r| r.name == name) {
+        if built_in_rules().iter().any(|r| r.name == name) {
             bail!("{name:?} is on OpenAgora's built-in never-capture list, which can't be changed");
         }
         return Ok(false);
     }
-    state::write(&never_file(paths), &rules)?;
+    state::write(&file, &rules)?;
+    update_user_rules_cache(file, &rules.rules);
     Ok(true)
 }
 

@@ -953,6 +953,9 @@ impl Gateway {
         name: &str,
         arguments: &Value,
     ) -> Option<ToolResult> {
+        if client.id != SUNDAY {
+            return None;
+        }
         Some(match name {
             "capture_window" => self.capture_tool(client, arguments["app"].as_str()),
             "read_window" => self.read_tool(client, arguments["app"].as_str()),

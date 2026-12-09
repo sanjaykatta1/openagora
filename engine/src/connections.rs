@@ -106,3 +106,20 @@ pub fn list(paths: &Paths) -> Result<Vec<Connection>> {
     all.sort_by(|a, b| a.app.cmp(&b.app));
     Ok(all)
 }
+
+pub fn list_json(paths: &Paths) -> Result<Vec<serde_json::Value>> {
+    Ok(list(paths)?
+        .iter()
+        .map(|c| {
+            serde_json::json!({
+                "app": c.app,
+                "connected_at": c.connected_at,
+                "expires_at": c.expires_at,
+                "usable": c.usable(),
+                "can_act": c.can_act(),
+                "scope": c.scope,
+                "port": c.port,
+            })
+        })
+        .collect())
+}

@@ -304,56 +304,68 @@ fn reply_in(response: &http::Response, id: u64) -> Result<Value> {
     bail!("T3 Code's reply had no answer to the request")
 }
 
+#[derive(Default, Clone)]
+struct SessionState {
+    initialized: bool,
+    id: Option<String>,
+}
+
 /// An MCP session with T3 Code over Streamable HTTP.
 pub struct Client {
-    port: u16,
     token: String,
-    session: Mutex<Option<String>>,
+    http: http::KeepAlive,
+    init_lock: Mutex<()>,
+    session: Mutex<SessionState>,
     next_id: AtomicU64,
 }
 
 impl Client {
     pub fn new(port: u16, token: &str) -> Client {
         Client {
-            port,
             token: token.to_string(),
-            session: Mutex::new(None),
+            http: http::KeepAlive::new(port),
+            init_lock: Mutex::new(()),
+            session: Mutex::new(SessionState::default()),
             next_id: AtomicU64::new(1),
         }
     }
 
-    fn post(&self, message: &Value, timeout: Duration) -> Result<http::Response, CallError> {
+    fn post_with_session(
+        &self,
+        message: &Value,
+        timeout: Duration,
+        session: Option<&str>,
+    ) -> Result<http::Response, CallError> {
         let auth = format!("Bearer {}", self.token);
-        let session = self.session.lock().unwrap().clone();
         let mut headers = vec![
             ("Content-Type", "application/json"),
             ("Accept", "application/json, text/event-stream"),
             ("Authorization", auth.as_str()),
             ("MCP-Protocol-Version", PROTOCOL),
         ];
-        if let Some(session) = &session {
-            headers.push(("Mcp-Session-Id", session.as_str()));
+        if let Some(session) = session {
+            headers.push(("Mcp-Session-Id", session));
         }
         // No Origin header: T3 refuses requests that carry one.
         let body = message.to_string();
-        let response = http::request(
-            "POST",
-            self.port,
-            "/mcp",
-            &headers,
-            Some(body.as_bytes()),
-            timeout,
-        )
-        .context("reaching T3 Code")?;
+        let response = self
+            .http
+            .request("POST", "/mcp", &headers, Some(body.as_bytes()), timeout)
+            .context("reaching T3 Code")?;
         if response.status == 401 || response.status == 403 {
             return Err(CallError::SignedOut);
         }
         Ok(response)
     }
 
+    fn post(&self, message: &Value, timeout: Duration) -> Result<http::Response, CallError> {
+        let session = self.session.lock().unwrap().id.clone();
+        self.post_with_session(message, timeout, session.as_deref())
+    }
+
     fn initialize(&self) -> Result<(), CallError> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
-        let response = self.post(
+        let response = self.post_with_session(
             &json!({
                 "jsonrpc": "2.0", "id": id, "method": "initialize",
                 "params": {
@@ -363,6 +375,7 @@ impl Client {
                 },
             }),
             Duration::from_secs(20),
+            None,
         )?;
         if response.status != 200 {
             return Err(anyhow!(
@@ -373,29 +386,56 @@ impl Client {
         }
         let session = response.header("Mcp-Session-Id").map(str::to_string);
         reply_in(&response, id)?;
-        *self.session.lock().unwrap() = session;
-        let _ = self.post(
+        let ack = self.post_with_session(
             &json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
             Duration::from_secs(10),
+            session.as_deref(),
         )?;
+        if ack.status >= 300 {
+            return Err(anyhow!(
+                "T3 Code rejected MCP session initialization (HTTP {})",
+                ack.status
+            )
+            .into());
+        }
+        *self.session.lock().unwrap() = SessionState {
+            initialized: true,
+            id: session,
+        };
         Ok(())
+    }
+
+    fn ensure_initialized(&self, stale_session: Option<&str>) -> Result<(), CallError> {
+        let _guard = self.init_lock.lock().unwrap();
+        let mut session = self.session.lock().unwrap();
+        if let Some(stale) = stale_session {
+            if session.id.as_deref() == Some(stale) {
+                *session = SessionState::default();
+            }
+        }
+        if session.initialized {
+            return Ok(());
+        }
+        drop(session);
+        self.initialize()
     }
 
     /// Sends a request and returns its `result`. A session T3 forgot is
     /// started again once.
     fn request(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, CallError> {
-        if self.session.lock().unwrap().is_none() {
-            self.initialize()?;
-        }
+        self.ensure_initialized(None)?;
         for attempt in 0..2 {
+            let sent_session = self.session.lock().unwrap().id.clone();
             let id = self.next_id.fetch_add(1, Ordering::SeqCst);
             let response = self.post(
                 &json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}),
                 timeout,
             )?;
             if response.status == 404 && attempt == 0 {
-                *self.session.lock().unwrap() = None;
-                self.initialize()?;
+                if sent_session.is_none() {
+                    self.session.lock().unwrap().initialized = false;
+                }
+                self.ensure_initialized(sent_session.as_deref())?;
                 continue;
             }
             if response.status != 200 {
@@ -488,15 +528,16 @@ impl Client {
         if !url.starts_with('/') || url.starts_with("//") {
             return Err(anyhow!("T3 Code's upload address isn't on this computer").into());
         }
-        let response = http::request(
-            "POST",
-            self.port,
-            url,
-            &[("Content-Type", mime)],
-            Some(bytes),
-            Duration::from_secs(60),
-        )
-        .context("uploading to T3 Code")?;
+        let response = self
+            .http
+            .request(
+                "POST",
+                url,
+                &[("Content-Type", mime)],
+                Some(bytes),
+                Duration::from_secs(60),
+            )
+            .context("uploading to T3 Code")?;
         if !(200..300).contains(&response.status) {
             return Err(anyhow!(
                 "T3 Code refused the upload (HTTP {}): {}",
@@ -517,7 +558,7 @@ pub struct T3 {
     id: String,
     name: String,
     accepts: Vec<String>,
-    client: Client,
+    client: std::sync::Arc<Client>,
 }
 
 impl T3 {
@@ -837,13 +878,14 @@ fn usable_connection(paths: &Paths, app: &str) -> Option<Connection> {
 /// Apps OpenAgora is connected to as destinations, as short lines for
 /// Sunday's hook.
 pub fn connected_destinations(paths: &Paths) -> Vec<String> {
+    let catalog = crate::catalog::Catalog::embedded_shared().ok();
     connections::list(paths)
         .unwrap_or_default()
         .into_iter()
         .filter(Connection::usable)
         .map(|c| {
-            let name = crate::catalog::Catalog::embedded()
-                .ok()
+            let name = catalog
+                .as_ref()
                 .and_then(|catalog| {
                     catalog
                         .listings
@@ -901,7 +943,7 @@ fn connected(gateway: &Gateway, m: &Manifest, port: u16) -> Result<T3, String> {
         id: m.id.clone(),
         name: m.name.clone(),
         accepts,
-        client: Client::new(port, &connection.access_token),
+        client: gateway.t3_client(&m.id, port, &connection.access_token),
     })
 }
 
@@ -1064,17 +1106,43 @@ pub fn passthrough_tools(app: &str, name: &str, tools: &[Value]) -> Vec<Value> {
         .collect()
 }
 
-/// The tools of the app on `port`, through OpenAgora's grant, if it's
-/// connected and answering.
-pub fn app_tools(paths: &Paths, app: &str, port: u16) -> Option<Vec<Value>> {
-    let connection = usable_connection(paths, app)?;
-    match Client::new(port, &connection.access_token).list_tools() {
+/// The tools of the app on `port`, through a given T3 client.
+pub fn app_tools_with_client(paths: &Paths, app: &str, client: &Client) -> Option<Vec<Value>> {
+    match client.list_tools() {
         Ok(tools) => Some(tools),
         Err(CallError::SignedOut) => {
             let _ = connections::sign_out(paths, app);
             None
         }
         Err(_) => None,
+    }
+}
+
+/// The tools of the app on `port`, through OpenAgora's grant, if it's
+/// connected and answering.
+pub fn app_tools(paths: &Paths, app: &str, port: u16) -> Option<Vec<Value>> {
+    let connection = usable_connection(paths, app)?;
+    let client = Client::new(port, &connection.access_token);
+    app_tools_with_client(paths, app, &client)
+}
+
+/// Calls one of the app's own tools using an existing T3 client.
+pub fn call_app_tool_with_client(
+    paths: &Paths,
+    app: &str,
+    client: &Client,
+    tool: &str,
+    arguments: Value,
+) -> Result<Value> {
+    match client.call_raw(tool, arguments, Duration::from_secs(280)) {
+        Ok(result) => Ok(result),
+        Err(CallError::SignedOut) => {
+            let _ = connections::sign_out(paths, app);
+            bail!(
+                "{app} no longer accepts OpenAgora's sign-in: the user connects it again in OpenAgora's Settings → Coding agents"
+            )
+        }
+        Err(CallError::Failed(e)) => Err(e),
     }
 }
 
@@ -1088,20 +1156,8 @@ pub fn call_app_tool(
 ) -> Result<Value> {
     let connection = usable_connection(paths, app)
         .ok_or_else(|| anyhow!("OpenAgora isn't connected to {app} any more"))?;
-    match Client::new(port, &connection.access_token).call_raw(
-        tool,
-        arguments,
-        Duration::from_secs(280),
-    ) {
-        Ok(result) => Ok(result),
-        Err(CallError::SignedOut) => {
-            let _ = connections::sign_out(paths, app);
-            bail!(
-                "{app} no longer accepts OpenAgora's sign-in: the user connects it again in OpenAgora's Settings → Coding agents"
-            )
-        }
-        Err(CallError::Failed(e)) => Err(e),
-    }
+    let client = Client::new(port, &connection.access_token);
+    call_app_tool_with_client(paths, app, &client, tool, arguments)
 }
 
 #[cfg(test)]

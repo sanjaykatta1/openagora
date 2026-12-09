@@ -21,6 +21,7 @@ type Action = "install" | "uninstall" | "start" | "stop" | "updateApp" | "open";
 /** Where the browser preview (`npm run preview`) keeps the user's choice. */
 const PREVIEW_PREFERENCES = "openagora-preview-personal-agent";
 const RELEASES = "https://github.com/sanjaykatta1/openagora/releases/latest";
+const EMPTY_PROGRESS: string[] = [];
 
 export function App() {
   const [toast, notify] = useToast();
@@ -39,6 +40,7 @@ export function App() {
   const [dashboardNav, setDashboardNav] = useState({ route: "/", seq: 0 });
   const [asks, setAsks] = useState<ConfirmRequest[]>([]);
   const [background, setBackground] = useState<BackgroundState | null>(null);
+  const [daemonPush, setDaemonPush] = useState(false);
 
   // Sunday is home for everyone who uses it, or hasn't answered yet.
   useEffect(() => {
@@ -91,40 +93,66 @@ export function App() {
     void refresh();
     void refreshSunday();
     if (!bridge) return;
-    const off = bridge.onProgress(({ id, line }) =>
+    void bridge.daemonPush?.().then(setDaemonPush, () => {});
+    const offCaps = bridge.onDaemonCapabilities?.(setDaemonPush);
+    const offCatalog = bridge.onCatalogChanged?.(() => void refresh());
+    const offSunday = bridge.onSundayChanged?.(() => void refreshSunday());
+    const offProgress = bridge.onProgress(({ id, line }) =>
       setProgress((p) => ({ ...p, [id]: [...(p[id] ?? []), line].slice(-200) })),
     );
-    const timer = window.setInterval(() => void refresh(), 5000);
     return () => {
-      off();
-      window.clearInterval(timer);
+      offCaps?.();
+      offCatalog?.();
+      offSunday?.();
+      offProgress();
     };
   }, [refresh, refreshSunday]);
 
-  // While Sunday runs, keep its status (and Hermes's gateway) fresh.
+  // Without daemon push notifications (fallback or offline harnesses), poll catalog periodically.
+  useEffect(() => {
+    if (!bridge || daemonPush) return;
+    let timer: number | undefined;
+    const grace = window.setTimeout(() => {
+      timer = window.setInterval(() => void refresh(), 5000);
+    }, 2000);
+    return () => {
+      window.clearTimeout(grace);
+      if (timer !== undefined) window.clearInterval(timer);
+    };
+  }, [daemonPush, refresh]);
+
+  // While Sunday runs without daemon push notifications, keep its status (and Hermes's gateway) fresh.
   const stage = sundayStage(sunday);
   useEffect(() => {
-    if (stage !== "running") return;
-    const timer = window.setInterval(() => void refreshSunday(), 10000);
-    return () => window.clearInterval(timer);
-  }, [stage, refreshSunday]);
+    if (daemonPush || stage !== "running") return;
+    let timer: number | undefined;
+    const grace = window.setTimeout(() => {
+      timer = window.setInterval(() => void refreshSunday(), 10000);
+    }, 2000);
+    return () => {
+      window.clearTimeout(grace);
+      if (timer !== undefined) window.clearInterval(timer);
+    };
+  }, [daemonPush, stage, refreshSunday]);
 
-  // Look again whenever Sunday or its settings come into view.
+  // Check again when Sunday or Settings come into view unless push already keeps running state fresh.
   useEffect(() => {
-    if (view.kind === "sunday" || view.kind === "settings") void refreshSunday();
-  }, [view.kind, refreshSunday]);
+    if (view.kind !== "sunday" && view.kind !== "settings") return;
+    if (!daemonPush || stage !== "running") void refreshSunday();
+  }, [view.kind, daemonPush, stage, refreshSunday]);
 
   const byId = useMemo(() => new Map(apps.map((a) => [a.id, a])), [apps]);
+  const installedApps = useMemo(() => apps.filter((a) => a.installed), [apps]);
   const agentListing = byId.get(SUNDAY_ID);
 
-  const openTab = (id: string) => {
+  const openTab = useCallback((id: string) => {
     if (byId.get(id)?.role === "agent") {
       setView({ kind: "sunday" });
       return;
     }
     setTabs((t) => (t.includes(id) ? t : [...t, id]));
     setView({ kind: "tab", id });
-  };
+  }, [byId]);
   const openTabRef = useRef(openTab);
   openTabRef.current = openTab;
 
@@ -243,13 +271,26 @@ export function App() {
     if (stage === "start" && agentListing) await act(agentListing, "start", "Starting Sunday…");
   };
 
-  const handleWikiChange = (enabled: boolean) => {
+  const run = useMemo(() => ({
+    onInstall: setInstalling,
+    onStart: (a: Listing) => void act(a, "start", "Starting…"),
+    onStop: (a: Listing) => void act(a, "stop", "Stopping…"),
+    onOpenTab: openTab,
+    onOpenWindow: (a: Listing) => void act(a, "open", "Opening…"),
+  }), [act, openTab]);
+
+  const onOpenStoreDetail = useCallback((id: string) => setView({ kind: "detail", id, from: "store" }), []);
+  const onOpenLibraryDetail = useCallback((id: string) => setView({ kind: "detail", id, from: "library" }), []);
+  const onBrowseStore = useCallback(() => setView({ kind: "store" }), []);
+  const onShowAskingConnect = useCallback(() => setAskingConnect(true), []);
+
+  const handleWikiChange = useCallback((enabled: boolean) => {
     setDashboardNav((prev) => {
       const nextRoute = !enabled && prev.route === "/memory-wiki" ? "/" : prev.route;
       if (stage === "running") return { route: nextRoute, seq: prev.seq + 1 };
       return nextRoute === prev.route ? prev : { ...prev, route: nextRoute };
     });
-  };
+  }, [stage]);
 
   if (!preferences) return null;
 
@@ -258,13 +299,6 @@ export function App() {
   const detailApp = view.kind === "detail" ? byId.get(view.id) : undefined;
   const showingDashboard = chosen && view.kind === "sunday" && stage === "running";
   const showingAppTab = (tabApp?.status === "running" && tabApp.pid !== null) || showingDashboard;
-  const run = {
-    onInstall: setInstalling,
-    onStart: (a: Listing) => void act(a, "start", "Starting…"),
-    onStop: (a: Listing) => void act(a, "stop", "Stopping…"),
-    onOpenTab: openTab,
-    onOpenWindow: (a: Listing) => void act(a, "open", "Opening…"),
-  };
 
   return (
     <NotifyProvider value={notify}>
@@ -329,22 +363,22 @@ export function App() {
               onBackground={setBackground} />
           )}
 
-          {view.kind === "store" && <Store apps={apps} busy={busy} onOpen={(id) => setView({ kind: "detail", id, from: "store" })} onInstall={setInstalling} />}
+          {view.kind === "store" && <Store apps={apps} busy={busy} onOpen={onOpenStoreDetail} onInstall={setInstalling} />}
 
           {view.kind === "library" && (
-            <Library {...run} apps={apps.filter((a) => a.installed)} busyById={busy}
-              onOpenPage={(id) => setView({ kind: "detail", id, from: "library" })} onBrowse={() => setView({ kind: "store" })} />
+            <Library {...run} apps={installedApps} busyById={busy}
+              onOpenPage={onOpenLibraryDetail} onBrowse={onBrowseStore} />
           )}
 
           {view.kind === "detail" && detailApp && (
-            <Detail {...run} app={detailApp} busy={busy[detailApp.id]} progress={progress[detailApp.id] ?? []}
+            <Detail {...run} app={detailApp} busy={busy[detailApp.id]} progress={progress[detailApp.id] ?? EMPTY_PROGRESS}
               back={view.from === "library" ? "Library" : "Store"} onBack={() => setView({ kind: view.from })} onUninstall={(a) => void act(a, "uninstall", a.role === "agent" ? "Removing Sunday…" : "Removing…")} />
           )}
 
           {/* Sunday's dashboard stays loaded while you look at other pages. */}
           {sunday && stage === "running" && (
             <SundayDashboard key={`${sunday.pid}`} status={sunday} visible={showingDashboard} route={dashboardNav.route}
-              routeSeq={dashboardNav.seq} busy={busy[SUNDAY_ID]} onConnect={() => setAskingConnect(true)} />
+              routeSeq={dashboardNav.seq} busy={busy[SUNDAY_ID]} onConnect={onShowAskingConnect} />
           )}
 
           {tabs.map((id) => {

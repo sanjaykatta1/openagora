@@ -4,10 +4,11 @@
 //! the audit log. Capture and the desk are in `capture.rs`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -24,19 +25,26 @@ use crate::paths::Paths;
 /// How long the user has to answer a confirmation (Hermes waits as long).
 const ANSWER_WITHIN: Duration = Duration::from_secs(300);
 
+type CustomCatalogStamp = Vec<(PathBuf, u64, Option<SystemTime>)>;
+pub(crate) type T3ClientEntry = (u16, String, Arc<crate::t3::Client>);
+
 pub struct Gateway {
     pub(crate) paths: Paths,
     catalog: Option<PathBuf>,
+    catalog_cache: Mutex<Option<(CustomCatalogStamp, Arc<Catalog>)>>,
     desktop: Mutex<Option<Arc<Peer>>>,
+    desktop_push: AtomicBool,
     clients: Mutex<Vec<Weak<Client>>>,
     /// Apps with an install, update or removal in progress.
-    busy: Mutex<BTreeSet<String>>,
+    pub(crate) busy: Mutex<BTreeSet<String>>,
     /// What OpenAgora's window said about its own windows.
     pub(crate) window: Mutex<WindowState>,
     /// The user's last press of Sunday's shortcut.
     pub(crate) called: Mutex<Option<Called>>,
     /// Connected apps' own tools for Sunday, as last asked (`app_tools.rs`).
     pub(crate) app_tools: Mutex<BTreeMap<String, (std::time::Instant, Vec<Value>)>>,
+    /// Persistent HTTP/MCP sessions to connected apps (`(port, token, client)`).
+    pub(crate) t3_clients: Mutex<BTreeMap<String, T3ClientEntry>>,
     /// Background mode's last capture (`history.rs`).
     pub(crate) background: Mutex<crate::history::Background>,
     /// Non-zero while a headless memory digest turn is running.
@@ -82,15 +90,38 @@ impl Gateway {
         Gateway {
             paths,
             catalog,
+            catalog_cache: Mutex::new(None),
             desktop: Mutex::new(None),
+            desktop_push: AtomicBool::new(false),
             clients: Mutex::new(Vec::new()),
             busy: Mutex::new(BTreeSet::new()),
             window: Mutex::new(WindowState::default()),
             called: Mutex::new(None),
             app_tools: Mutex::new(BTreeMap::new()),
+            t3_clients: Mutex::new(BTreeMap::new()),
             background: Mutex::new(crate::history::Background::default()),
             digest_active: AtomicUsize::new(0),
         }
+    }
+
+    pub(crate) fn t3_client(&self, app: &str, port: u16, token: &str) -> Arc<crate::t3::Client> {
+        let mut cache = self.t3_clients.lock().unwrap();
+        if let Some((cached_port, cached_token, client)) = cache.get(app)
+            && *cached_port == port
+            && cached_token == token
+        {
+            return Arc::clone(client);
+        }
+        let client = Arc::new(crate::t3::Client::new(port, token));
+        cache.insert(
+            app.to_string(),
+            (port, token.to_string(), Arc::clone(&client)),
+        );
+        client
+    }
+
+    pub(crate) fn drop_t3_client(&self, app: &str) {
+        self.t3_clients.lock().unwrap().remove(app);
     }
 
     pub(crate) fn enter_digest(&self) -> DigestGuard<'_> {
@@ -105,17 +136,30 @@ impl Gateway {
     /// OpenAgora's window connected: it can show confirmations, open apps and
     /// capture windows. `hello` is what it said about itself.
     pub fn attach_desktop(&self, peer: Arc<Peer>, hello: &Value) {
+        let supports_push = hello["capabilities"].as_bool() == Some(true);
         *self.window.lock().unwrap() = WindowState::default();
         self.set_window(hello);
-        *self.desktop.lock().unwrap() = Some(peer);
+        self.desktop_push.store(supports_push, Ordering::Relaxed);
+        *self.desktop.lock().unwrap() = Some(Arc::clone(&peer));
         self.background_window_attached();
+        if supports_push {
+            let _ = peer.notify(
+                "daemon/capabilities",
+                json!({ "methods": crate::daemon_rpc::CAPABILITIES }),
+            );
+        }
     }
 
     pub fn detach_desktop(&self, peer: &Arc<Peer>) {
         let mut desktop = self.desktop.lock().unwrap();
         if desktop.as_ref().is_some_and(|d| Arc::ptr_eq(d, peer)) {
             *desktop = None;
+            self.desktop_push.store(false, Ordering::Relaxed);
         }
+    }
+
+    pub(crate) fn desktop_supports_push(&self) -> bool {
+        self.desktop_push.load(Ordering::Relaxed) && self.desktop().is_some()
     }
 
     pub(crate) fn desktop(&self) -> Option<Arc<Peer>> {
@@ -214,14 +258,14 @@ impl Gateway {
 
     /// A request from OpenAgora's window.
     pub fn desktop_request(&self, method: &str, params: &Value) -> Option<Result<Value, String>> {
-        Some(match method {
-            "ping" => Ok(json!({})),
-            "shortcut/pressed" => Ok(self.shortcut_pressed()),
-            "shortcut/capture" => self.shortcut_capture(params),
-            "desk/add" => self.desk_add(params),
-            "connections/connect" => self.connect_app(params),
-            _ => return None,
-        })
+        match method {
+            "ping" => Some(Ok(json!({}))),
+            "shortcut/pressed" => Some(Ok(self.shortcut_pressed())),
+            "shortcut/capture" => Some(self.shortcut_capture(params)),
+            "desk/add" => Some(self.desk_add(params)),
+            "connections/connect" => Some(self.connect_app(params)),
+            _ => self.handle_rpc(method, params),
+        }
     }
 
     /// A notification from OpenAgora's window.
@@ -231,10 +275,23 @@ impl Gateway {
         }
     }
 
-    pub(crate) fn catalog(&self) -> Result<Catalog> {
+    pub(crate) fn catalog(&self) -> Result<Arc<Catalog>> {
         match &self.catalog {
-            Some(dir) => Catalog::load(dir),
-            None => Catalog::embedded(),
+            Some(dir) => {
+                let stamp = custom_catalog_stamp(dir);
+                {
+                    let cache = self.catalog_cache.lock().unwrap();
+                    if let Some((cached_stamp, catalog)) = cache.as_ref()
+                        && cached_stamp == &stamp
+                    {
+                        return Ok(Arc::clone(catalog));
+                    }
+                }
+                let loaded = Arc::new(Catalog::load(dir)?);
+                *self.catalog_cache.lock().unwrap() = Some((stamp, Arc::clone(&loaded)));
+                Ok(loaded)
+            }
+            None => Catalog::embedded_shared(),
         }
     }
 
@@ -371,21 +428,37 @@ impl Handler for Gateway {
         }
     }
 
-    fn call(&self, client: &Client, name: &str, arguments: &Value) -> ToolResult {
+    fn call(&self, client: &Client, name: &str, arguments: &Value) -> Option<ToolResult> {
         if let Some(result) = self.call_capture_tool(client, name, arguments) {
-            return result;
+            return Some(result);
         }
         if let Some(result) = self.call_history_tool(client, name, arguments) {
-            return result;
+            return Some(result);
         }
         if let Some(result) = self.call_handoff_tool(client, name, arguments) {
-            return result;
+            return Some(result);
         }
         if let Some(result) = self.call_sessions_tool(client, name, arguments) {
-            return result;
+            return Some(result);
         }
         if let Some(result) = self.call_passthrough(client, name, arguments) {
-            return result;
+            return Some(result);
+        }
+        if client.id != capture::SUNDAY
+            || !matches!(
+                name,
+                "store_search"
+                    | "store_show"
+                    | "app_status"
+                    | "app_install"
+                    | "app_update"
+                    | "app_uninstall"
+                    | "app_start"
+                    | "app_stop"
+                    | "app_open"
+            )
+        {
+            return None;
         }
         let result = (|| -> Result<ToolResult> {
             let catalog = self.catalog()?;
@@ -415,10 +488,10 @@ impl Handler for Gateway {
                 "app_start" => self.start(client, &engine, m),
                 "app_stop" => self.stop(client, &engine, m),
                 "app_open" => self.open(client, &engine, m),
-                _ => ToolResult::error(format!("unknown tool {name}")),
+                _ => unreachable!(),
             })
         })();
-        result.unwrap_or_else(|e| ToolResult::error(format!("{e:#}")))
+        Some(result.unwrap_or_else(|e| ToolResult::error(format!("{e:#}"))))
     }
 }
 
@@ -659,7 +732,10 @@ impl Gateway {
             }),
         };
         match done {
-            Ok(text) => ToolResult::text(text),
+            Ok(text) => {
+                self.push_app_changed(&m.id, m.role == Role::Agent);
+                ToolResult::text(text)
+            }
             Err(e) => {
                 entry.outcome = format!("failed: {e:#}");
                 ToolResult::error(format!("{e:#}"))
@@ -670,13 +746,16 @@ impl Gateway {
     fn start(&self, client: &Client, engine: &Engine, m: &Manifest) -> ToolResult {
         let mut entry = Entry::new(&client.id, "app_start", &m.id);
         let result = match engine.start(m) {
-            Ok(running) => ToolResult::text(match running.url {
-                Some(url) => format!(
-                    "{} is running at {url}. Show it to the user with app_open.",
-                    m.name
-                ),
-                None => format!("{} is running in the background.", m.name),
-            }),
+            Ok(running) => {
+                self.push_app_changed(&m.id, m.role == Role::Agent);
+                ToolResult::text(match running.url {
+                    Some(url) => format!(
+                        "{} is running at {url}. Show it to the user with app_open.",
+                        m.name
+                    ),
+                    None => format!("{} is running in the background.", m.name),
+                })
+            }
             Err(e) => {
                 entry.outcome = format!("failed: {e:#}");
                 ToolResult::error(format!("{e:#}"))
@@ -694,8 +773,12 @@ impl Gateway {
             self.audit(&entry);
             return ToolResult::error("Sunday can't stop itself.");
         }
+        self.drop_t3_client(&m.id);
         let result = match engine.stop(m) {
-            Ok(true) => ToolResult::text(format!("Stopped {}.", m.name)),
+            Ok(true) => {
+                self.push_app_changed(&m.id, m.role == Role::Agent);
+                ToolResult::text(format!("Stopped {}.", m.name))
+            }
             Ok(false) => ToolResult::text(format!("{} was not running.", m.name)),
             Err(e) => {
                 entry.outcome = format!("failed: {e:#}");
@@ -743,6 +826,25 @@ impl Gateway {
         self.audit(&entry);
         result
     }
+}
+
+fn custom_catalog_stamp(root: &Path) -> CustomCatalogStamp {
+    let apps = root.join("apps");
+    let Ok(entries) = fs::read_dir(&apps) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path().join("app.toml"))
+        .collect();
+    paths.sort();
+    paths
+        .into_iter()
+        .map(|path| match fs::metadata(&path) {
+            Ok(m) => (path, m.len(), m.modified().ok()),
+            Err(_) => (path, 0, None),
+        })
+        .collect()
 }
 
 /// Releases an app id from `Gateway::busy` even if an operation panics.

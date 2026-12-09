@@ -238,7 +238,6 @@ async function run() {
   const lines = async () => (await log.getByRole('listitem').allInnerTexts()).map((t) => t.replace(/\s+/g, ' '));
   await waitFor(async () => (await lines()).length === 3, 'the audit log to load');
   let listed = await lines();
-  assert.equal(listed.length, 3);
   assert.match(listed[0], /^Sunday read coding sessions: codex — you said no in OpenAgora's window; not read/);
   assert.match(listed[1], /^Claude Code read what Sunday sent: ctx-1 — allowed/);
   assert.match(listed[2], /^Sunday capture a window: firefox — you said yes in OpenAgora's window/);

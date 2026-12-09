@@ -670,6 +670,49 @@ pub fn report(engine: &Engine, m: &Manifest) -> Result<Report> {
     })
 }
 
+/// Sunday's state for the desktop app and CLI `--json` output.
+pub fn status_json(engine: &Engine, m: &Manifest) -> Result<serde_json::Value> {
+    let report = report(engine, m)?;
+    // A dashboard an earlier OpenAgora started outside Sunday's profile isn't
+    // Sunday's; starting Sunday replaces it.
+    let (dashboard, url, pid, port) = match engine.status(&m.id)? {
+        Status::Running(r) if r.profile == m.profile => ("running", r.url, Some(r.pid), r.port),
+        _ => ("stopped", None, None, None),
+    };
+    // Hermes's dashboard reports its own gateway; OpenAgora only shows it.
+    let gateway = port
+        .and_then(|port| {
+            let profile = m.profile.as_deref().unwrap_or("default");
+            crate::http::get_json(port, &format!("/api/status?profile={profile}"))
+        })
+        .map(|s| {
+            serde_json::json!({
+                "running": s["gateway_running"],
+                "state": s["gateway_state"],
+                "platforms": s["gateway_platforms"],
+            })
+        });
+    Ok(serde_json::json!({
+        "id": m.id,
+        "name": m.name,
+        "profile": m.profile,
+        "hermes": report.hermes.as_ref().map(|p| p.display().to_string()),
+        "installed": report.installed,
+        "adopted": report.adopted,
+        "ask_how_to_start": report.ask_how_to_start,
+        "version": report.version.as_ref().map(|v| v.to_string()),
+        "min_version": MIN_VERSION.to_string(),
+        "version_ok": report.version_ok(),
+        "setup": report.profile.as_str(),
+        "profile_dir": report.dir.as_ref().map(|p| p.display().to_string()),
+        "connected": record(engine, m)?.is_some_and(|r| r.connected),
+        "dashboard": dashboard,
+        "url": url,
+        "pid": pid,
+        "gateway": gateway,
+    }))
+}
+
 /// Sets Sunday up: records an existing Hermes without reinstalling it, checks
 /// its version, creates the profile and writes Sunday's SOUL.md block.
 ///

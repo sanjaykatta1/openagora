@@ -2,8 +2,8 @@
 // that take work. Connecting an agent runs the agent's own commands, shown
 // first; connecting an app opens the app's own approval page. The engine does
 // both, and writes them to the audit log.
-import { useState } from "react";
-import { bridge, type App, type CodingAgent } from "./api";
+import { memo, useCallback, useState } from "react";
+import { bridge, type App, type CodingAgent, type CodingAgentsState } from "./api";
 import { Commands, Dialog, Row, useAction, useEngine, useNotify } from "./ui";
 
 /** A question before a change: the commands that will run, or what to do. */
@@ -15,9 +15,24 @@ interface Asking {
   run?: () => Promise<unknown>;
 }
 
-export function CodingAgentsSettings(props: { apps: App[] }) {
-  const [state, reload] = useEngine((b) => b.codingAgents.state());
-  const { run, busy } = useAction(reload);
+export const CodingAgentsSettings = memo(function CodingAgentsSettings(props: {
+  apps: App[];
+  initial?: CodingAgentsState | null;
+  revalidate?: boolean;
+  onUpdate?: (value: CodingAgentsState) => void;
+  onMutate?: () => void;
+}) {
+  const { onMutate } = props;
+  const [state, reload] = useEngine((b) => b.codingAgents.state(), {
+    initial: props.initial,
+    revalidate: props.revalidate,
+    onUpdate: props.onUpdate,
+  });
+  const after = useCallback(async () => {
+    await reload();
+    onMutate?.();
+  }, [reload, onMutate]);
+  const { run, busy } = useAction(after);
   const notify = useNotify();
   const [asking, setAsking] = useState<Asking | null>(null);
   if (!bridge || !state) return null;
@@ -89,4 +104,4 @@ export function CodingAgentsSettings(props: { apps: App[] }) {
       )}
     </>
   );
-}
+});

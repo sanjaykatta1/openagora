@@ -3,8 +3,8 @@
 // the digest that keeps memory fresh, and background mode are the user's
 // choice, each set up with the exact commands shown first. The engine runs
 // them, and writes them to the audit log.
-import { useState } from "react";
-import { bridge, type BackgroundState } from "./api";
+import { memo, useCallback, useState } from "react";
+import { bridge, type BackgroundState, type BackgroundStatus, type MemoryState } from "./api";
 import { BackgroundSettings } from "./Background";
 import { Commands, Dialog, Row, SwitchRow, useAction, useEngine } from "./ui";
 
@@ -18,14 +18,32 @@ interface Asking {
 
 const DIGEST = "hermes -p sunday -z \"OpenAgora digest…\" -s openagora-memory -t memory,mcp-openagora";
 
-export function MemorySettings(props: {
-  background: BackgroundState | null;
+export const MemorySettings = memo(function MemorySettings(props: {
+  background?: BackgroundState | null;
   onBackground: (state: BackgroundState) => void;
   onOpenPage: (route: string) => void;
   onWikiChange?: (enabled: boolean) => void;
+  initialMemory?: MemoryState | null;
+  initialBackground?: BackgroundStatus | null;
+  ready?: boolean;
+  revalidateMemory?: boolean;
+  revalidateBackground?: boolean;
+  onUpdateMemory?: (value: MemoryState) => void;
+  onUpdateBackground?: (value: BackgroundStatus) => void;
+  onMutateMemory?: () => void;
+  onMutateBackground?: () => void;
 }) {
-  const [state, reload] = useEngine((b) => b.memory.state());
-  const { run, busy } = useAction(reload);
+  const { onMutateMemory } = props;
+  const [state, reload] = useEngine((b) => b.memory.state(), {
+    initial: props.initialMemory,
+    revalidate: props.revalidateMemory,
+    onUpdate: props.onUpdateMemory,
+  });
+  const after = useCallback(async () => {
+    await reload();
+    onMutateMemory?.();
+  }, [reload, onMutateMemory]);
+  const { run, busy } = useAction(after);
   const [asking, setAsking] = useState<Asking | null>(null);
   if (!bridge) return null;
   const provider = state?.providers.find((p) => p.id === state.provider);
@@ -94,7 +112,15 @@ export function MemorySettings(props: {
         {busy && <li className="row muted" role="status">Working…</li>}
       </ul>}
 
-      <BackgroundSettings state={props.background} onChange={props.onBackground} />
+      <BackgroundSettings
+        state={props.background}
+        onChange={props.onBackground}
+        initial={props.initialBackground}
+        ready={props.ready}
+        revalidate={props.revalidateBackground}
+        onUpdate={props.onUpdateBackground}
+        onMutate={props.onMutateBackground}
+      />
 
       {state && state.sessions.length > 0 && <section>
         <h2>Coding sessions Sunday can read</h2>
@@ -119,4 +145,4 @@ export function MemorySettings(props: {
       )}
     </>
   );
-}
+});

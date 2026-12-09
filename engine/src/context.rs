@@ -385,18 +385,9 @@ fn history_has_text(history: &[Value], needle: &str) -> bool {
 }
 
 fn detect_compaction(history: &[Value], before: &Snapshot, current_summary: Option<&str>) -> bool {
-    if before.history_len > 0 && history.len() < before.history_len {
-        return true;
-    }
-    if let Some(hash) = current_summary {
-        if before.summary_hash.as_deref() != Some(hash) {
-            return true;
-        }
-    }
-    if before.history_len > 2 && !history_has_text(history, "[OpenAgora, the current state.") {
-        return true;
-    }
-    false
+    (before.history_len > 0 && history.len() < before.history_len)
+        || current_summary.is_some_and(|hash| before.summary_hash.as_deref() != Some(hash))
+        || (before.history_len > 2 && !history_has_text(history, "[OpenAgora, the current state."))
 }
 
 /// Remembers what Sunday was told in this turn's session, for its next turn.

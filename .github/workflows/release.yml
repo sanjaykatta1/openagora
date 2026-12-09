@@ -54,8 +54,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { target: aarch64-apple-darwin, os: macos-14 }
-          - { target: x86_64-apple-darwin, os: macos-14 }
+          - { target: aarch64-apple-darwin, os: macos-15 }
+          - { target: x86_64-apple-darwin, os: macos-15 }
           - { target: x86_64-unknown-linux-musl, os: ubuntu-latest, arch: amd64 }
           - { target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm, arch: arm64 }
           - { target: x86_64-pc-windows-msvc, os: windows-latest }
@@ -131,7 +131,7 @@ jobs:
 
   macos-package:
     needs: build
-    runs-on: macos-14
+    runs-on: macos-15
     outputs:
       signed: ${{ steps.package.outputs.signed }}
       notarized: ${{ steps.package.outputs.notarized }}
@@ -263,7 +263,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-14, macos-15-intel]
+        os: [macos-15, macos-15-intel]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4

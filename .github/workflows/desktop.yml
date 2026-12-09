@@ -108,6 +108,8 @@ jobs:
           # GitHub has supplied credentials for a same-repository branch.
           CSC_FOR_PULL_REQUEST: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
           ARCH: ${{ matrix.arch }}
+          # A build that may be published must be signed; never ship it unsigned.
+          OPENAGORA_REQUIRE_SIGNING: ${{ github.event_name == 'workflow_dispatch' && inputs.publish }}
         run: packaging/macos/ci-build.sh --desktop "$ARCH"
       - name: Checksum desktop installers
         shell: bash

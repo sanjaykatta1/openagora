@@ -652,11 +652,9 @@ fn sunday_keeps_what_it_remembers_and_a_digest_keeps_it_fresh() {
     let skills = env
         .data
         .join("sunday/skills/openagora/openagora-memory/SKILL.md");
-    assert!(
-        fs::read_to_string(&skills)
-            .unwrap()
-            .contains("requires_tools: [mcp__openagora__coding_activity]")
-    );
+    let skill = fs::read_to_string(&skills).unwrap();
+    assert!(skill.contains("coding_activity"));
+    assert!(!skill.contains("requires_tools"));
 
     // Long-term memory: Holographic, only after a yes, and only on a Hermes
     // new enough for it.

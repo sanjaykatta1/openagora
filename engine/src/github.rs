@@ -3,8 +3,9 @@
 
 use std::env;
 use std::fs;
+use std::io::Write;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
@@ -30,19 +31,20 @@ fn api_root() -> String {
 
 pub fn latest_release(repo: &str) -> Result<Release> {
     let url = format!("{}/repos/{repo}/releases/latest", api_root());
-    let mut args = vec![
+    let args = vec![
         "-H".to_string(),
         "Accept: application/vnd.github+json".to_string(),
+        url.clone(),
     ];
     // A token raises the rate limit; curl does not forward it on redirects.
-    if let Ok(token) = env::var("GITHUB_TOKEN")
-        && !token.is_empty()
-    {
-        args.push("-H".into());
-        args.push(format!("Authorization: Bearer {token}"));
-    }
-    args.push(url.clone());
-    let body = curl(&args).with_context(|| format!("looking up the latest release of {repo}"))?;
+    // It goes to curl on stdin, not as an argument any user can read in `ps`.
+    let config = env::var("GITHUB_TOKEN")
+        .ok()
+        .filter(|t| !t.is_empty())
+        .map(|token| auth_config(&token))
+        .transpose()?;
+    let body = curl_with(&args, config.as_deref())
+        .with_context(|| format!("looking up the latest release of {repo}"))?;
     let json: serde_json::Value =
         serde_json::from_slice(&body).with_context(|| format!("reading {url}"))?;
     let assets = json["assets"]
@@ -81,24 +83,31 @@ pub fn pick<'a>(release: &'a Release, pattern: &str) -> Result<&'a Asset> {
     }
 }
 
-/// Downloads `asset` to `dest`, verifying its SHA-256 when GitHub reports one.
+/// Downloads `asset` to `dest` and checks it against the SHA-256 GitHub
+/// reports. An asset without one is refused: nothing else ties the bytes
+/// to what the app's developers uploaded.
 pub fn download(asset: &Asset, dest: &Path) -> Result<()> {
+    let Some(expected) = asset
+        .digest
+        .as_deref()
+        .and_then(|d| d.strip_prefix("sha256:"))
+        .filter(|hex| hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+    else {
+        bail!(
+            "GitHub reports no SHA-256 checksum for {}, so OpenAgora can't verify the download; nothing was installed",
+            asset.name
+        );
+    };
     curl(&[
         "-o".to_string(),
         dest.display().to_string(),
         asset.url.clone(),
     ])
     .with_context(|| format!("downloading {}", asset.name))?;
-    if let Some(expected) = asset
-        .digest
-        .as_deref()
-        .and_then(|d| d.strip_prefix("sha256:"))
-    {
-        let actual = sha256_hex(&fs::read(dest)?);
-        if !actual.eq_ignore_ascii_case(expected) {
-            let _ = fs::remove_file(dest);
-            bail!("{} failed its checksum check; it was deleted", asset.name);
-        }
+    let actual = sha256_hex(&fs::read(dest)?);
+    if !actual.eq_ignore_ascii_case(expected) {
+        let _ = fs::remove_file(dest);
+        bail!("{} failed its checksum check; it was deleted", asset.name);
     }
     Ok(())
 }
@@ -110,12 +119,41 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
+/// A curl config (read with `-K -`) that sends `token` as a bearer token.
+fn auth_config(token: &str) -> Result<String> {
+    if token.chars().any(char::is_control) {
+        bail!("GITHUB_TOKEN contains invalid control characters");
+    }
+    let escaped = token.replace('\\', "\\\\").replace('"', "\\\"");
+    Ok(format!("header = \"Authorization: Bearer {escaped}\"\n"))
+}
+
 fn curl(args: &[String]) -> Result<Vec<u8>> {
-    let out = Command::new("curl")
-        .args(["-fsSL", "--retry", "2"])
+    curl_with(args, None)
+}
+
+/// Runs curl; `config`, when given, is passed on stdin so secrets in it
+/// never appear on the command line.
+fn curl_with(args: &[String], config: Option<&str>) -> Result<Vec<u8>> {
+    let mut cmd = Command::new("curl");
+    cmd.args(["-fsSL", "--retry", "2"]);
+    if config.is_some() {
+        cmd.args(["-K", "-"]).stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+    let mut child = cmd
         .args(args)
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .context("running curl (is it installed?)")?;
+    if let Some(config) = config {
+        // A write error means curl exited early; its status says why.
+        let mut stdin = child.stdin.take().context("curl's stdin")?;
+        let _ = stdin.write_all(config.as_bytes());
+    }
+    let out = child.wait_with_output().context("running curl")?;
     if !out.status.success() {
         bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
     }
@@ -143,7 +181,32 @@ pub fn glob(pattern: &str, name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::glob;
+    use super::{auth_config, glob};
+
+    #[test]
+    fn auth_config_escapes_the_token() {
+        assert_eq!(
+            auth_config(r#"ab"c\d"#).unwrap(),
+            "header = \"Authorization: Bearer ab\\\"c\\\\d\"\n"
+        );
+    }
+
+    #[test]
+    fn auth_config_rejects_control_characters() {
+        for bad in [
+            "tok\nen",
+            "tok\ren",
+            "tok\r\nX-Evil: 1",
+            "tok\0en",
+            "tok\ten",
+            "tok\x7fen",
+        ] {
+            let err = auth_config(bad).unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(msg.contains("control characters"), "{msg}");
+            assert!(!msg.contains("tok"), "error leaked token: {msg}");
+        }
+    }
 
     #[test]
     fn glob_matches() {

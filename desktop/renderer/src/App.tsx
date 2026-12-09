@@ -2,7 +2,7 @@
 // here; each page is its own file.
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { NEW_AGENT_PREFERENCES, SUNDAY_ID, parseAgentPreferences, type AgentPreferences } from "../../electron/agents";
-import { bridge, errorText, type App as Listing, type BackgroundState, type ConfirmRequest, type EngineResult, type ProjectInfo, type SundaySetupChoice, type SundayStatus, type UpdateState } from "./api";
+import { bridge, errorText, type AcpSessionInfo, type App as Listing, type BackgroundState, type ConfirmRequest, type EngineResult, type ProjectInfo, type SundaySetupChoice, type SundayStatus, type UpdateState } from "./api";
 import { AppTab, StoppedTab } from "./AppTab";
 import { backgroundWords } from "./Background";
 import { ChatView } from "./ChatView";
@@ -11,6 +11,7 @@ import { AgentConfirm } from "./Confirm";
 import { Settings, type SettingsTab } from "./Settings";
 import { Detail, InstallDialog, Library, Store } from "./Store";
 import { ConnectDialog, SundayDashboard, SundayHome, sundayStage } from "./Sunday";
+import { getResolvedTheme, subscribeTheme, toggleTheme, type ThemeScheme } from "./theme";
 import { Monogram, NotifyProvider, useToast } from "./ui";
 
 type View =
@@ -45,6 +46,12 @@ export function App() {
   const [showDiscovered, setShowDiscovered] = useState(false);
   const [splitTabId, setSplitTabId] = useState<string | null>(null);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [theme, setTheme] = useState<ThemeScheme>(() => getResolvedTheme());
+  const [chatSessions, setChatSessions] = useState<AcpSessionInfo[]>([]);
+  const [activeChatSessionId, setActiveChatSessionId] = useState<string | null>(null);
+  const [chatBusy, setChatBusy] = useState(false);
+  const [newChatSeq, setNewChatSeq] = useState(0);
+  const [requestedSession, setRequestedSession] = useState<{ id: string; seq: number } | null>(null);
   const [asks, setAsks] = useState<ConfirmRequest[]>([]);
   const [background, setBackground] = useState<BackgroundState | null>(null);
   const [daemonPush, setDaemonPush] = useState(false);
@@ -127,6 +134,8 @@ export function App() {
       offProjects?.();
     };
   }, [refresh, refreshSunday, refreshProjects]);
+
+  useEffect(() => subscribeTheme(setTheme), []);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -365,6 +374,12 @@ export function App() {
     });
   }, [stage]);
 
+  const onSessionsChange = useCallback((sessions: AcpSessionInfo[], activeId: string | null, isBusy: boolean) => {
+    setChatSessions(sessions);
+    setActiveChatSessionId(activeId);
+    setChatBusy(isBusy);
+  }, []);
+
   if (!preferences) return null;
 
   const chosen = preferences.selectedAgent === SUNDAY_ID;
@@ -382,6 +397,19 @@ export function App() {
     || (splitActive && splitApp?.status === "running" && splitApp.pid !== null);
   const pinnedProjects = projects.filter((p) => p.pinned);
   const discoveredProjects = projects.filter((p) => !p.pinned);
+
+  const startNewChat = () => {
+    setDashboardNav((prev) => ({ route: null, seq: prev.seq }));
+    setView({ kind: "sunday" });
+    setNewChatSeq((s) => s + 1);
+  };
+
+  const selectSidebarSession = (sessionId: string) => {
+    setDashboardNav((prev) => ({ route: null, seq: prev.seq }));
+    setView({ kind: "sunday" });
+    setRequestedSession((prev) => ({ id: sessionId, seq: (prev?.seq ?? 0) + 1 }));
+  };
+
   const splitOptions = tabs
     .map((id) => byId.get(id))
     .filter((a): a is Listing => !!a);
@@ -391,48 +419,87 @@ export function App() {
       <div className="shell">
         <aside className="sidebar">
           <div className="brand"><span className="brand-mark" aria-hidden>◆</span>OpenAgora</div>
-          <nav className="nav-list" aria-label="OpenAgora">
-            <NavButton active={view.kind === "sunday" && (!chosen || dashboardNav.route !== null || !chatAvailable)} onClick={() => openProjectChat(activeProject)}>Sunday</NavButton>
-            <NavButton active={view.kind === "store" || (view.kind === "detail" && view.from === "store")} onClick={() => setView({ kind: "store" })}>Store</NavButton>
-            <NavButton active={view.kind === "library" || (view.kind === "detail" && view.from === "library")} onClick={() => setView({ kind: "library" })}>Library</NavButton>
-          </nav>
-          {chosen && (
-            <div className="sidebar-section">
-              <div className="sidebar-section-head">
-                <span>Projects</span>
-                <button type="button" className="icon-btn" title="Add project" aria-label="Add project" onClick={() => void addProject()}>+</button>
+          {canMountChat ? (
+            <>
+              <button
+                type="button"
+                className="sidebar-new-chat"
+                disabled={chatBusy}
+                onClick={startNewChat}
+              >
+                <svg className="nav-icon" viewBox="0 0 16 16" fill="none" aria-hidden>
+                  <path d="M8 3.25v9.5M3.25 8h9.5" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
+                </svg>
+                <span>New chat</span>
+              </button>
+              <div className="sidebar-section">
+                <div className="sidebar-section-head">
+                  <span>Projects</span>
+                  <button type="button" className="icon-btn" title="Add project" aria-label="Add project" onClick={() => void addProject()}>+</button>
+                </div>
+                <nav className="nav-list" aria-label="Projects">
+                  <NavButton
+                    active={view.kind === "sunday" && dashboardNav.route === null && activeProject === null}
+                    onClick={() => openProjectChat(null)}
+                  >
+                    All Projects
+                  </NavButton>
+                  {pinnedProjects.map((p) => (
+                    <div key={p.id} className={view.kind === "sunday" && dashboardNav.route === null && activeProject?.root === p.root ? "nav tab active" : "nav tab"}>
+                      <button type="button" className="tab-open project-open" onClick={() => openProjectChat(p)} title={p.root}>
+                        <span className="project-name">{p.name}</span>
+                        {p.branch && <span className="project-branch">{p.branch}</span>}
+                      </button>
+                      <button type="button" className="tab-close" title={`Unpin ${p.name}`} aria-label={`Unpin ${p.name}`} onClick={() => void removeProject(p)}>×</button>
+                    </div>
+                  ))}
+                  {discoveredProjects.length > 0 && (
+                    <button type="button" className="nav muted-nav" onClick={() => setShowDiscovered((v) => !v)}>
+                      {showDiscovered ? "▾" : "▸"} Discovered ({discoveredProjects.length})
+                    </button>
+                  )}
+                  {showDiscovered && discoveredProjects.map((p) => (
+                    <div key={p.id} className={view.kind === "sunday" && dashboardNav.route === null && activeProject?.root === p.root ? "nav tab active" : "nav tab"}>
+                      <button type="button" className="tab-open project-open" onClick={() => openProjectChat(p)} title={`${p.sources.join(", ")} · ${p.root}`}>
+                        <span className="project-name">{p.name}</span>
+                      </button>
+                      <button type="button" className="tab-close" title={`Pin ${p.name}`} aria-label={`Pin ${p.name}`} onClick={() => void pinProject(p)}>+</button>
+                    </div>
+                  ))}
+                </nav>
               </div>
-              <nav className="nav-list" aria-label="Projects">
-                <NavButton
-                  active={view.kind === "sunday" && dashboardNav.route === null && activeProject === null}
-                  onClick={() => openProjectChat(null)}
-                >
-                  All Projects
-                </NavButton>
-                {pinnedProjects.map((p) => (
-                  <div key={p.id} className={view.kind === "sunday" && dashboardNav.route === null && activeProject?.root === p.root ? "nav tab active" : "nav tab"}>
-                    <button type="button" className="tab-open project-open" onClick={() => openProjectChat(p)} title={p.root}>
-                      <span className="project-name">{p.name}</span>
-                      {p.branch && <span className="project-branch">{p.branch}</span>}
-                    </button>
-                    <button type="button" className="tab-close" title={`Unpin ${p.name}`} aria-label={`Unpin ${p.name}`} onClick={() => void removeProject(p)}>×</button>
+              {chatSessions.length > 0 && (
+                <div className="sidebar-section">
+                  <div className="sidebar-section-head">
+                    <span>Chats</span>
                   </div>
-                ))}
-                {discoveredProjects.length > 0 && (
-                  <button type="button" className="nav muted-nav" onClick={() => setShowDiscovered((v) => !v)}>
-                    {showDiscovered ? "▾" : "▸"} Discovered ({discoveredProjects.length})
-                  </button>
-                )}
-                {showDiscovered && discoveredProjects.map((p) => (
-                  <div key={p.id} className={view.kind === "sunday" && dashboardNav.route === null && activeProject?.root === p.root ? "nav tab active" : "nav tab"}>
-                    <button type="button" className="tab-open project-open" onClick={() => openProjectChat(p)} title={`${p.sources.join(", ")} · ${p.root}`}>
-                      <span className="project-name">{p.name}</span>
-                    </button>
-                    <button type="button" className="tab-close" title={`Pin ${p.name}`} aria-label={`Pin ${p.name}`} onClick={() => void pinProject(p)}>+</button>
-                  </div>
-                ))}
+                  <nav className="nav-list" aria-label="Recent chats">
+                    {chatSessions.slice(0, 6).map((s) => (
+                      <button
+                        key={s.sessionId}
+                        type="button"
+                        className={view.kind === "sunday" && dashboardNav.route === null && activeChatSessionId === s.sessionId ? "nav chat-list-item active" : "nav chat-list-item"}
+                        disabled={chatBusy}
+                        title={s.title || s.sessionId}
+                        onClick={() => selectSidebarSession(s.sessionId)}
+                      >
+                        <span className="chat-list-title">{s.title || s.sessionId.slice(0, 12)}</span>
+                      </button>
+                    ))}
+                  </nav>
+                </div>
+              )}
+              <nav className="nav-list sidebar-meta-nav" aria-label="OpenAgora">
+                <NavButton active={view.kind === "store" || (view.kind === "detail" && view.from === "store")} onClick={() => setView({ kind: "store" })}>Store</NavButton>
+                <NavButton active={view.kind === "library" || (view.kind === "detail" && view.from === "library")} onClick={() => setView({ kind: "library" })}>Library</NavButton>
               </nav>
-            </div>
+            </>
+          ) : (
+            <nav className="nav-list" aria-label="OpenAgora">
+              <NavButton active={view.kind === "sunday"} onClick={() => openProjectChat(activeProject)}>Sunday</NavButton>
+              <NavButton active={view.kind === "store" || (view.kind === "detail" && view.from === "store")} onClick={() => setView({ kind: "store" })}>Store</NavButton>
+              <NavButton active={view.kind === "library" || (view.kind === "detail" && view.from === "library")} onClick={() => setView({ kind: "library" })}>Library</NavButton>
+            </nav>
           )}
           {tabs.length > 0 && (
             <nav className="nav-list open-apps" aria-label="Open apps">
@@ -456,6 +523,24 @@ export function App() {
               </button>
             )}
             <UpdateButton />
+            <button
+              type="button"
+              className="nav theme-toggle"
+              aria-label={theme === "dark" ? "Switch to light mode" : "Switch to dark mode"}
+              onClick={() => setTheme(toggleTheme())}
+            >
+              {theme === "dark" ? (
+                <svg className="nav-icon" viewBox="0 0 16 16" fill="none" aria-hidden>
+                  <circle cx="8" cy="8" r="3" stroke="currentColor" strokeWidth="1.4" />
+                  <path d="M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M12.6 3.4l-1.1 1.1M4.5 11.5l-1.1 1.1" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" />
+                </svg>
+              ) : (
+                <svg className="nav-icon" viewBox="0 0 16 16" fill="none" aria-hidden>
+                  <path d="M13.2 9.8A5.5 5.5 0 0 1 6.2 2.8a5.6 5.6 0 1 0 7 7z" stroke="currentColor" strokeWidth="1.4" strokeLinejoin="round" />
+                </svg>
+              )}
+              <span>{theme === "dark" ? "Light mode" : "Dark mode"}</span>
+            </button>
             <NavButton active={view.kind === "settings"} onClick={() => setView({ kind: "settings" })}>Settings</NavButton>
           </div>
         </aside>
@@ -532,6 +617,9 @@ export function App() {
                   onToggleSplit={(id) => setSplitTabId(id)}
                   onOpenCommandPalette={() => setPaletteOpen(true)}
                   onAddProject={() => void addProject()}
+                  newChatSeq={newChatSeq}
+                  requestedSession={requestedSession}
+                  onSessionsChange={onSessionsChange}
                 />
               </section>
             )}

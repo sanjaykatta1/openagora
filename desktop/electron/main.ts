@@ -1235,6 +1235,15 @@ function registerIpc(): void {
   };
   const desktopState = () => ({ settings, shortcutError, screen: screenAccess(), accessibility: accessibility(), launchAtLogin: atLogin(), platform: process.platform });
   handle("desktop-settings", desktopState);
+  handle("set-theme", (_e, theme: unknown) => {
+    if (theme !== "system" && theme !== "light" && theme !== "dark") {
+      throw new Error("invalid theme");
+    }
+    nativeTheme.themeSource = theme;
+    const bg = windowBackground();
+    if (mainWin && !mainWin.isDestroyed()) mainWin.setBackgroundColor(bg);
+    if (panelWin && !panelWin.isDestroyed()) panelWin.setBackgroundColor(bg);
+  });
   handle("save-desktop-settings", (_e, value: unknown) => {
     settings = saveDesktopSettings(app.getPath("userData"), value);
     registerShortcut(settings.shortcut);

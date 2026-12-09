@@ -273,7 +273,7 @@ async function run() {
 
   // Escape inside main window's Sunday dashboard <webview> closes an open Dialog.
   await app.evaluate(() => { globalThis.fake.connected = false; });
-  await page.getByRole('button', { name: /^Sunday/ }).click();
+  await page.getByRole('button', { name: 'All Projects', exact: true }).click();
   await page.getByRole('button', { name: 'Dashboard' }).click();
   await page.getByRole('button', { name: 'Connect…' }).click();
   const connectDialog = page.getByRole('dialog', { name: 'Let Sunday use OpenAgora?' });

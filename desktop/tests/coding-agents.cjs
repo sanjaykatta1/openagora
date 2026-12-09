@@ -196,9 +196,10 @@ async function run() {
     () => dashboard.requests.filter((r) => r === '/api/dashboard/plugins/rescan?profile=sunday').length > rescansBeforeOff,
     'dashboard plugin rescan after disabling Memory Wiki',
   );
-  // Returning to Sunday resets the disabled `/memory-wiki` route back to `/`.
-  await page.getByRole('button', { name: 'Sunday', exact: true }).click();
+  // Disabling Memory Wiki resets the `/memory-wiki` route back to `/` automatically.
   await waitFor(() => dashboard.requests.at(-1) === '/?profile=sunday', 'Sunday dashboard to leave /memory-wiki after disabling');
+  await page.getByRole('button', { name: 'All Projects', exact: true }).click();
+  await page.locator('.chat-shell').waitFor();
   await page.getByRole('button', { name: /^Settings/ }).click();
   await page.getByRole('tab', { name: 'Memory' }).click();
 

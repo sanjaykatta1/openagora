@@ -129,6 +129,7 @@ contextBridge.exposeInMainWorld("openagora", {
     },
   },
   desktopSettings: () => ipcRenderer.invoke("desktop-settings"),
+  setTheme: (theme: "system" | "light" | "dark") => ipcRenderer.invoke("set-theme", theme),
   saveDesktopSettings: (value: unknown) => ipcRenderer.invoke("save-desktop-settings", value),
   setLaunchAtLogin: (on: boolean) => ipcRenderer.invoke("set-launch-at-login", on),
   openScreenSettings: () => ipcRenderer.invoke("open-screen-settings"),

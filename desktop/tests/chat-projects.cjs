@@ -159,8 +159,22 @@ async function run() {
   await waitFor(() => daemon.connected(), 'window to connect');
   await page.locator('.chat-shell').waitFor();
 
-  // 1. Sidebar: All Projects + pinned openagora + collapsible discovered + Add project button.
+  // 1. Sidebar: single New chat button, All Projects (no redundant Sunday button), pinned repos, Light/Dark mode toggle.
   await page.getByRole('button', { name: 'All Projects', exact: true }).waitFor();
+  assert.equal(await page.locator('.sidebar').getByRole('button', { name: 'Sunday', exact: true }).count(), 0);
+  await page.locator('.sidebar-new-chat').waitFor();
+  assert.equal(await page.locator('.chat-header').getByRole('button', { name: /New chat/ }).count(), 0);
+  assert.equal(await page.locator('.chat-header').getByLabel('Session').count(), 0);
+  await page.locator('.composer-bar').getByLabel('Model', { exact: true }).waitFor();
+  await page.locator('.composer-bar').getByLabel('Mode', { exact: true }).waitFor();
+  const themeBtn = page.locator('.theme-toggle');
+  await themeBtn.waitFor();
+  const initialScheme = await page.evaluate(() => document.querySelector('meta[name="color-scheme"]')?.getAttribute('content'));
+  await themeBtn.click();
+  const toggledScheme = await page.evaluate(() => document.querySelector('meta[name="color-scheme"]')?.getAttribute('content'));
+  assert.ok(toggledScheme === 'light' || toggledScheme === 'dark', `expected explicit light/dark scheme, got ${toggledScheme}`);
+  assert.notEqual(toggledScheme, initialScheme);
+  await themeBtn.click();
   await page.locator('.project-open').filter({ hasText: 'openagora' }).waitFor();
   await page.getByRole('button', { name: /Discovered \(1\)/ }).click();
   await page.locator('.project-open').filter({ hasText: 'legacy-cli' }).waitFor();

@@ -514,6 +514,7 @@ export interface Bridge {
     onPermissionDone(callback: (requestId: string) => void): () => void;
   };
   desktopSettings(): Promise<DesktopState>;
+  setTheme?(theme: "system" | "light" | "dark"): Promise<void>;
   saveDesktopSettings(value: DesktopSettings): Promise<DesktopState>;
   setLaunchAtLogin(on: boolean): Promise<DesktopState>;
   openScreenSettings(): Promise<void>;

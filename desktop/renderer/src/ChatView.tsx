@@ -67,6 +67,9 @@ interface ChatViewProps {
   onToggleSplit?: (id: string | null) => void;
   onOpenCommandPalette?: () => void;
   onAddProject?: () => void;
+  newChatSeq?: number;
+  requestedSession?: { id: string; seq: number } | null;
+  onSessionsChange?: (sessions: AcpSessionInfo[], activeId: string | null, busy: boolean) => void;
 }
 
 const CODING_AGENT_CHIPS = [
@@ -264,6 +267,9 @@ export function ChatView(props: ChatViewProps) {
     onToggleSplit,
     onOpenCommandPalette,
     onAddProject,
+    newChatSeq = 0,
+    requestedSession,
+    onSessionsChange,
   } = props;
 
   const notify = useNotify();
@@ -298,6 +304,8 @@ export function ChatView(props: ChatViewProps) {
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const filePickerRef = useRef<HTMLInputElement | null>(null);
+  const lastNewChatSeqRef = useRef(newChatSeq);
+  const lastReqSessionSeqRef = useRef(requestedSession?.seq ?? 0);
 
   useEffect(() => {
     activeSessionRef.current = sessionId;
@@ -547,7 +555,7 @@ export function ChatView(props: ChatViewProps) {
     scrollEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
   }, [messages.length, visiblePermissions.length, asks.length]);
 
-  const switchSession = async (targetSessionId: string) => {
+  const switchSession = useCallback(async (targetSessionId: string) => {
     if (!bridge?.acp || !targetSessionId || targetSessionId === sessionId) return;
     const gen = ++initGenRef.current;
     setLoadingSession(true);
@@ -574,7 +582,25 @@ export function ChatView(props: ChatViewProps) {
         setLoadingSession(false);
       }
     }
-  };
+  }, [applySessionMeta, project, sessionId, workspaceCwd]);
+
+  useEffect(() => {
+    onSessionsChange?.(sessionList, sessionId, loadingSession || busyTurn);
+  }, [busyTurn, loadingSession, onSessionsChange, sessionId, sessionList]);
+
+  useEffect(() => {
+    if (newChatSeq > 0 && newChatSeq !== lastNewChatSeqRef.current) {
+      lastNewChatSeqRef.current = newChatSeq;
+      void initSessionForWorkspace(true);
+    }
+  }, [initSessionForWorkspace, newChatSeq]);
+
+  useEffect(() => {
+    if (requestedSession && requestedSession.seq !== lastReqSessionSeqRef.current) {
+      lastReqSessionSeqRef.current = requestedSession.seq;
+      void switchSession(requestedSession.id);
+    }
+  }, [requestedSession, switchSession]);
 
   // Detect `@query` at the end of draft text for instant mention autocomplete.
   const activeMention = useMemo(() => {
@@ -782,91 +808,54 @@ export function ChatView(props: ChatViewProps) {
                 <span className="pill subtle">{project.worktrees.length} worktree{project.worktrees.length > 1 ? "s" : ""}</span>
               )}
               {!project && projects.length > 0 && (
-                <span className="muted-inline">{projects.length} project{projects.length === 1 ? "" : "s"}</span>
+                <span className="pill subtle">{projects.length} project{projects.length === 1 ? "" : "s"}</span>
+              )}
+              {project && !compact && (
+                <button type="button" className="btn ghost sm" onClick={() => void loadBriefSnippet()}>
+                  Brief
+                </button>
               )}
             </div>
           )}
         </div>
 
         <div className="chat-toolbar">
-          {project && !compact && (
-            <button type="button" className="btn ghost sm" onClick={() => void loadBriefSnippet()}>
-              Brief
-            </button>
-          )}
-          {!compact && sessionList.length > 0 && (
-            <select
-              aria-label="Session"
-              className="chat-select"
-              value={sessionId ?? ""}
+          {compact && (
+            <button
+              type="button"
+              className="btn ghost sm"
               disabled={loadingSession || busyTurn}
-              onChange={(e) => void switchSession(e.target.value)}
+              onClick={() => void initSessionForWorkspace(true)}
             >
-              {sessionList.map((s) => (
-                <option key={s.sessionId} value={s.sessionId}>
-                  {s.title || s.sessionId.slice(0, 12)}
-                </option>
-              ))}
-            </select>
-          )}
-          <button
-            type="button"
-            className="btn ghost sm"
-            disabled={loadingSession || busyTurn}
-            onClick={() => void initSessionForWorkspace(true)}
-          >
-            + New chat
-          </button>
-          {models && models.available.length > 0 && !compact && (
-            <select
-              aria-label="Model"
-              className="chat-select"
-              value={models.current}
-              onChange={(e) => {
-                const next = e.target.value;
-                setModels({ ...models, current: next });
-                if (sessionId) void bridge?.acp.setModel(sessionId, next);
-              }}
-            >
-              {models.available.map((m) => (
-                <option key={m.modelId} value={m.modelId}>{m.name || m.modelId}</option>
-              ))}
-            </select>
-          )}
-          {modes && modes.available.length > 0 && !compact && (
-            <select
-              aria-label="Mode"
-              className="chat-select"
-              value={modes.current}
-              onChange={(e) => {
-                const next = e.target.value;
-                setModes({ ...modes, current: next });
-                if (sessionId) void bridge?.acp.setMode(sessionId, next);
-              }}
-            >
-              {modes.available.map((m) => (
-                <option key={m.id} value={m.id}>{m.name || m.id}</option>
-              ))}
-            </select>
+              + New chat
+            </button>
           )}
           {!compact && onToggleSplit && splitOptions.length > 0 && (
             splitTabId ? (
-              <button type="button" className="btn sm" onClick={() => onToggleSplit(null)}>
-                Exit split
+              <button type="button" className="split-btn active" onClick={() => onToggleSplit(null)}>
+                <svg className="btn-icon" viewBox="0 0 16 16" fill="none" aria-hidden>
+                  <rect x="2" y="2.5" width="12" height="11" rx="2" stroke="currentColor" strokeWidth="1.4" />
+                  <path d="M8 2.5v11" stroke="currentColor" strokeWidth="1.4" />
+                </svg>
+                <span>Exit split</span>
               </button>
             ) : (
               <button
                 type="button"
-                className="btn ghost sm"
+                className="split-btn"
                 onClick={() => onToggleSplit(splitOptions[0].id)}
                 title={`Split with ${splitOptions[0].name}`}
               >
-                Split · {splitOptions[0].name}
+                <svg className="btn-icon" viewBox="0 0 16 16" fill="none" aria-hidden>
+                  <rect x="2" y="2.5" width="12" height="11" rx="2" stroke="currentColor" strokeWidth="1.4" />
+                  <path d="M8 2.5v11" stroke="currentColor" strokeWidth="1.4" />
+                </svg>
+                <span>Split · {splitOptions[0].name}</span>
               </button>
             )
           )}
           {!compact && onOpenCommandPalette && (
-            <button type="button" className="btn ghost sm" onClick={onOpenCommandPalette} title="Command Palette (Cmd+K)">
+            <button type="button" className="kbd-btn" onClick={onOpenCommandPalette} title="Command Palette (Cmd+K)">
               ⌘K
             </button>
           )}
@@ -920,7 +909,8 @@ export function ChatView(props: ChatViewProps) {
       )}
 
       <div className="chat-stream" role="log" aria-live="polite">
-        {messages.length === 0 && !loadingSession && (
+        <div className="chat-stream-inner">
+          {messages.length === 0 && !loadingSession && (
           <div className="chat-empty">
             <p className="chat-empty-title">
               {project ? `Sunday in ${project.name}` : "Sunday · All Projects"}
@@ -1022,93 +1012,76 @@ export function ChatView(props: ChatViewProps) {
         )}
 
         <div ref={scrollEndRef} />
+        </div>
       </div>
 
-      {/* Live Desk Tray directly above composer */}
-      {(deskItems.length > 0 || !compact) && (
-        <div className="desk-tray" aria-label="Desk items for Sunday">
-          {deskItems.map((item) => (
-            <div key={item.id} className="desk-item" title={item.source.app}>
-              {item.preview_data_url ? (
-                <img src={item.preview_data_url} alt={item.name ?? item.kind} className="desk-thumb" />
-              ) : (
-                <span className="desk-icon" aria-hidden>{item.kind === "link" ? "↗" : "📄"}</span>
-              )}
-              <span className="desk-label">
-                {item.name || item.preview_text || item.source.app}
-              </span>
-              <button
-                type="button"
-                className="desk-remove"
-                aria-label={`Remove ${item.name || item.kind} from desk`}
-                onClick={() => void bridge?.desk.remove(item.id).then(refreshDesk)}
-              >
-                ×
-              </button>
-            </div>
-          ))}
-          {!compact && (
-            <div className="desk-quick">
-              <button
-                type="button"
-                className="btn ghost sm"
-                onClick={() => void bridge?.desk.addClipboard().then(refreshDesk).catch((e: unknown) => notify(errorText(e), true))}
-              >
-                + Clipboard
-              </button>
-              <button type="button" className="btn ghost sm" onClick={() => filePickerRef.current?.click()}>
-                + File
-              </button>
-              <input
-                ref={filePickerRef}
-                type="file"
-                multiple
-                hidden
-                onChange={(e) => { addFiles([...(e.target.files ?? [])]); e.target.value = ""; }}
-              />
+      {/* Unified Composer Card with attachments, @mentions, model/mode selectors & actions */}
+      <div className="composer-dock">
+        <div className="composer-card">
+          {mentionCandidates.length > 0 && (
+            <div className="mention-popover" role="listbox" aria-label="Context mentions">
+              {mentionCandidates.map((cand, idx) => (
+                <button
+                  key={cand.key}
+                  type="button"
+                  role="option"
+                  aria-selected={idx === mentionIndex}
+                  className={idx === mentionIndex ? "mention-opt active" : "mention-opt"}
+                  onMouseDown={(e) => { e.preventDefault(); pickMention(cand); }}
+                >
+                  <span className="mention-tag">@{cand.label}</span>
+                  {cand.hint && <span className="mention-hint">{cand.hint}</span>}
+                </button>
+              ))}
             </div>
           )}
-        </div>
-      )}
 
-      {/* Composer with @project / @agent / @screen autocomplete chips */}
-      <div className="composer-wrap">
-        {mentionCandidates.length > 0 && (
-          <div className="mention-popover" role="listbox" aria-label="Context mentions">
-            {mentionCandidates.map((cand, idx) => (
-              <button
-                key={cand.key}
-                type="button"
-                role="option"
-                aria-selected={idx === mentionIndex}
-                className={idx === mentionIndex ? "mention-opt active" : "mention-opt"}
-                onMouseDown={(e) => { e.preventDefault(); pickMention(cand); }}
-              >
-                <span className="mention-tag">@{cand.label}</span>
-                {cand.hint && <span className="mention-hint">{cand.hint}</span>}
-              </button>
-            ))}
-          </div>
-        )}
+          {(deskItems.length > 0 || chips.length > 0) && (
+            <div className="composer-attachments">
+              {deskItems.length > 0 && (
+                <div className="desk-tray" aria-label="Desk items for Sunday">
+                  {deskItems.map((item) => (
+                    <div key={item.id} className="desk-item" title={item.source.app}>
+                      {item.preview_data_url ? (
+                        <img src={item.preview_data_url} alt={item.name ?? item.kind} className="desk-thumb" />
+                      ) : (
+                        <span className="desk-icon" aria-hidden>{item.kind === "link" ? "↗" : "📄"}</span>
+                      )}
+                      <span className="desk-label">
+                        {item.name || item.preview_text || item.source.app}
+                      </span>
+                      <button
+                        type="button"
+                        className="desk-remove"
+                        aria-label={`Remove ${item.name || item.kind} from desk`}
+                        onClick={() => void bridge?.desk.remove(item.id).then(refreshDesk)}
+                      >
+                        ×
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
 
-        {chips.length > 0 && (
-          <div className="chip-row composer-chips">
-            {chips.map((c) => (
-              <span key={c.key} className="mention-chip">
-                <span>@{c.label}</span>
-                <button
-                  type="button"
-                  aria-label={`Remove @${c.label}`}
-                  onClick={() => setChips((prev) => prev.filter((x) => x.key !== c.key))}
-                >
-                  ×
-                </button>
-              </span>
-            ))}
-          </div>
-        )}
+              {chips.length > 0 && (
+                <div className="chip-row composer-chips">
+                  {chips.map((c) => (
+                    <span key={c.key} className="mention-chip">
+                      <span>@{c.label}</span>
+                      <button
+                        type="button"
+                        aria-label={`Remove @${c.label}`}
+                        onClick={() => setChips((prev) => prev.filter((x) => x.key !== c.key))}
+                      >
+                        ×
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
 
-        <div className="composer-row">
           <textarea
             ref={textareaRef}
             className="composer-input"
@@ -1148,24 +1121,89 @@ export function ChatView(props: ChatViewProps) {
               }
             }}
           />
-          {busyTurn ? (
-            <button
-              type="button"
-              className="btn danger sm"
-              onClick={() => sessionId && void bridge?.acp.cancel(sessionId)}
-            >
-              Stop
-            </button>
-          ) : (
-            <button
-              type="button"
-              className="btn primary sm"
-              disabled={(!draft.trim() && chips.length === 0) || acpStatus.state === "unavailable"}
-              onClick={() => void sendMessage()}
-            >
-              Send
-            </button>
-          )}
+
+          <div className="composer-bar">
+            <div className="composer-tools">
+              {!compact && (
+                <>
+                  <button
+                    type="button"
+                    className="btn ghost sm composer-attach-btn"
+                    title="Attach clipboard text or screenshot"
+                    onClick={() => void bridge?.desk.addClipboard().then(refreshDesk).catch((e: unknown) => notify(errorText(e), true))}
+                  >
+                    + Clipboard
+                  </button>
+                  <button
+                    type="button"
+                    className="btn ghost sm composer-attach-btn"
+                    title="Attach file"
+                    onClick={() => filePickerRef.current?.click()}
+                  >
+                    + File
+                  </button>
+                  <input
+                    ref={filePickerRef}
+                    type="file"
+                    multiple
+                    hidden
+                    onChange={(e) => { addFiles([...(e.target.files ?? [])]); e.target.value = ""; }}
+                  />
+                </>
+              )}
+              {models && models.available.length > 0 && !compact && (
+                <select
+                  aria-label="Model"
+                  className="composer-select model-select"
+                  value={models.current}
+                  onChange={(e) => {
+                    const next = e.target.value;
+                    setModels({ ...models, current: next });
+                    if (sessionId) void bridge?.acp.setModel(sessionId, next);
+                  }}
+                >
+                  {models.available.map((m) => (
+                    <option key={m.modelId} value={m.modelId}>{m.name || m.modelId}</option>
+                  ))}
+                </select>
+              )}
+              {modes && modes.available.length > 0 && !compact && (
+                <select
+                  aria-label="Mode"
+                  className="composer-select mode-select"
+                  value={modes.current}
+                  onChange={(e) => {
+                    const next = e.target.value;
+                    setModes({ ...modes, current: next });
+                    if (sessionId) void bridge?.acp.setMode(sessionId, next);
+                  }}
+                >
+                  {modes.available.map((m) => (
+                    <option key={m.id} value={m.id}>{m.name || m.id}</option>
+                  ))}
+                </select>
+              )}
+            </div>
+
+            {busyTurn ? (
+              <button
+                type="button"
+                className="btn danger sm send-btn"
+                onClick={() => sessionId && void bridge?.acp.cancel(sessionId)}
+              >
+                Stop
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="btn primary sm send-btn"
+                disabled={(!draft.trim() && chips.length === 0) || acpStatus.state === "unavailable"}
+                onClick={() => void sendMessage()}
+              >
+                Send
+              </button>
+            )}
+          </div>
         </div>
       </div>
     </div>

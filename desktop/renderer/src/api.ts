@@ -301,7 +301,7 @@ export interface Bridge {
   updateApp(id: string): Promise<EngineResult>;
   sundayStatus(): Promise<SundayStatus>;
   sundaySetup(choice: SundaySetupChoice): Promise<EngineResult>;
-  sundayRescanPlugins(url: string, profile: string): Promise<void>;
+  sundayRescanPlugins(): Promise<void>;
   sundayConnect(): Promise<EngineResult>;
   sundayDisconnect(): Promise<EngineResult>;
   answerConfirm(id: string, allowed: boolean, choice?: string): Promise<void>;

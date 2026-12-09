@@ -30,6 +30,7 @@ export function Settings(props: {
   apps: App[];
   onConnect: (connect: boolean) => void;
   onOpenPage: (route: string) => void;
+  onWikiChange?: (enabled: boolean) => void;
   onStopUsing: () => void;
   onRemove: () => void;
   onBackground: (state: BackgroundState) => void;
@@ -42,7 +43,7 @@ export function Settings(props: {
       onOpenPage={props.onOpenPage} onStopUsing={props.onStopUsing} onRemove={props.onRemove} />,
     privacy: () => <PrivacySettings />,
     agents: () => <CodingAgentsSettings apps={props.apps} />,
-    memory: () => <MemorySettings onBackground={props.onBackground} onOpenPage={props.onOpenPage} />,
+    memory: () => <MemorySettings onBackground={props.onBackground} onOpenPage={props.onOpenPage} onWikiChange={props.onWikiChange} />,
     activity: () => <ActivitySettings />,
   };
   return (

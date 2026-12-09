@@ -740,12 +740,12 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                             let enabling = state == "on";
                             let question = if enabling {
                                 format!(
-                                    "Enable Memory Wiki for Sunday? Shows auto-compiled subject pages, daily logs from Sunday's session history, and persistent memory in Sunday's dashboard with zero extra LLM calls. OpenAgora runs Hermes's own command for the sunday profile only:\n  {}",
+                                    "Enable Memory Wiki for Sunday? Shows auto-compiled subject pages, daily logs from Sunday's session history, and persistent memory in Sunday's dashboard with zero extra LLM calls. OpenAgora runs Hermes's own command for the sunday profile only:\n  {}\nIf Sunday's dashboard is already running, restart Sunday if backend plugin routes don't load.",
                                     status.wiki.enable_commands.join("\n  ")
                                 )
                             } else {
                                 format!(
-                                    "Disable Memory Wiki for Sunday? OpenAgora runs Hermes's own command for the sunday profile only:\n  {}\nSunday's sessions and memory files stay in Sunday's profile.",
+                                    "Disable Memory Wiki for Sunday? OpenAgora runs Hermes's own command for the sunday profile only:\n  {}\nSunday's sessions and memory files stay in Sunday's profile; restart Sunday if you also want backend plugin routes unloaded.",
                                     status.wiki.disable_commands.join("\n  ")
                                 )
                             };
@@ -769,11 +769,13 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                             done?;
                             if enabling {
                                 println!(
-                                    "Memory Wiki is enabled for Sunday. Open {} in Sunday's dashboard to view it.",
+                                    "Memory Wiki is enabled for Sunday. Open {} in Sunday's dashboard to view it (restart Sunday if the dashboard was already running and API routes don't appear).",
                                     status.wiki.route
                                 );
                             } else {
-                                println!("Memory Wiki is disabled for Sunday.");
+                                println!(
+                                    "Memory Wiki is disabled for Sunday (restart Sunday if the dashboard was already running to unload backend plugin routes)."
+                                );
                             }
                         }
                         MemoryCmd::Digest { state, yes } if state == "on" => {
@@ -2129,9 +2131,9 @@ fn sunday_json(engine: &Engine, m: &Manifest) -> anyhow::Result<serde_json::Valu
         "installed": report.installed,
         "adopted": report.adopted,
         "ask_how_to_start": report.ask_how_to_start,
+        "version_ok": report.version_ok(),
         "version": report.version.map(|v| v.to_string()),
         "min_version": MIN_VERSION.to_string(),
-        "version_ok": report.version_ok(),
         "setup": report.profile.as_str(),
         "profile_dir": report.dir.as_ref().map(|p| p.display().to_string()),
         "connected": sunday::record(engine, m)?.is_some_and(|r| r.connected),

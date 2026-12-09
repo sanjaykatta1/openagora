@@ -522,12 +522,15 @@ Three layers, as the issue lays out; Hermes holds the memory itself.
   `openagora sunday memory wiki on` (or Settings → Memory), after a yes, installs
   and enables `hermes-memory-wiki` for Sunday (`hermes -p sunday plugins install
   hermes-memory-wiki --enable --yes-deps`, or `hermes -p sunday plugins enable
-  memory-wiki` if already present). It adds a read-only **Memory Wiki** tab at
-  `/memory-wiki` in Sunday's dashboard showing auto-compiled subject pages, daily
-  logs from Sunday's `state.db`, and persistent memory (`MEMORY.md` / `USER.md`)
-  with zero extra LLM calls. `openagora sunday memory wiki off` runs
-  `hermes -p sunday plugins disable memory-wiki`. Actions are in the audit log
-  (`memory_wiki`).
+  memory-wiki` if already present). It needs Hermes 0.21.6 or later. It adds a
+  read-only **Memory Wiki** tab at `/memory-wiki` in Sunday's dashboard showing
+  auto-compiled subject pages, daily logs from Sunday's `state.db`, and
+  persistent memory (`MEMORY.md` / `USER.md`) with zero extra LLM calls; OpenAgora
+  calls `/api/dashboard/plugins/rescan` on toggle and before opening
+  `/memory-wiki`. If Sunday's dashboard was already running, restart Sunday if
+  backend `/api/plugins/memory-wiki/*` routes need to load (or unload on disable).
+  `openagora sunday memory wiki off` runs `hermes -p sunday plugins disable
+  memory-wiki`. Actions are in the audit log (`memory_wiki`).
 - **Keeping memory fresh: the digest.** `openagora sunday memory digest on`
   (after a yes) lets Sunday always read the agents' sessions, and while
   OpenAgora runs, every two hours when a session changed, it runs one turn of
@@ -572,7 +575,7 @@ logs.
   copies settings, keys, `SOUL.md`, skills and memory but not history). Messaging
   bots are copied only on request (`--clone-channels`), because a bot can belong
   to only one profile. Model logins are shared from Hermes's root auth.
-- **Minimum Hermes 0.21.3** (tested through `v1.0.0` "Olympus"), checking live `hermes --version` output and offering `hermes update` when older.
+- **Minimum Hermes 0.21.3** (tested through `v1.0.0` "Olympus"), checking `hermes --version` when the `hermes` binary changes or no cached version is saved and offering `hermes update` when older.
 - **Identity.** A marked, OpenAgora-managed block at the top of the profile's
   `SOUL.md` (source: `sunday/SOUL.md`) says its name is Sunday on every surface,
   what OpenAgora is and Sunday's job, and the rules: confirm before installing,

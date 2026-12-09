@@ -259,10 +259,12 @@ openagora sunday memory digest off
 Sunday answers "what did I do in my coding sessions today?" from the same
 sessions, after asking you in OpenAgora's window. Holographic is installed with
 `hermes -p sunday plugins install holographic` and `hermes -p sunday memory
-setup holographic`, for Sunday's profile only. Memory Wiki installs/enables the
-official `hermes-memory-wiki` plugin on Sunday's profile to browse compiled
-subjects, daily logs, and `MEMORY.md`/`USER.md` in Sunday's dashboard
-(`/memory-wiki`) with zero model calls. The digest runs while OpenAgora
+setup holographic`, for Sunday's profile only. Memory Wiki (Hermes 0.21.6 or
+later) installs/enables the official `hermes-memory-wiki` plugin on Sunday's
+profile to browse compiled subjects, daily logs, and `MEMORY.md`/`USER.md` in
+Sunday's dashboard (`/memory-wiki`) with zero model calls (restart Sunday if its
+dashboard was already running and backend plugin routes need to reload/unload).
+The digest runs while OpenAgora
 runs, as one turn of Sunday's (`hermes -p sunday -z …`) with only its memory and
 OpenAgora's tools.
 

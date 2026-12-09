@@ -27,6 +27,10 @@ fi
 
 case "$1" in
   --version)
+    if [ -f "$root/.fake-version-fail" ]; then
+      echo "fake hermes: temporary version probe failure" >&2
+      exit 1
+    fi
     echo "Hermes Agent v$(cat "$root/.fake-version" 2>/dev/null || echo 0.21.6) (2026.10.8)"
     echo "Install directory: $root/hermes-agent"
     exit 0 ;;

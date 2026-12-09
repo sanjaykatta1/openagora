@@ -706,18 +706,33 @@ function registerIpc(): void {
     return runEngine(["sunday", "memory", "use", provider, "--yes"]);
   });
   handle("memory-off", () => runEngine(["sunday", "memory", "off", "--yes"]));
-  handle("memory-wiki", (_e, on: unknown) => {
-    if (typeof on !== "boolean") throw new Error("invalid choice");
-    return runEngine(["sunday", "memory", "wiki", on ? "on" : "off", "--yes"]);
-  });
-  handle("sunday-rescan-plugins", async (_e, url: unknown, profile: unknown) => {
+  async function rescanSundayPlugins(): Promise<void> {
+    const r = await runEngine(["sunday", "status", "--json"]);
+    if (!r.ok) return;
+    let status: unknown;
+    try {
+      status = JSON.parse(r.stdout);
+    } catch {
+      return;
+    }
+    const s = status && typeof status === "object" ? status as Record<string, unknown> : null;
+    if (!s || s.dashboard !== "running") return;
+    const url = s.url;
+    const profile = s.profile;
     if (typeof url !== "string" || !LOCAL_URL.test(url) || typeof profile !== "string" || !VALID_ID.test(profile)) {
-      throw new Error("invalid dashboard address");
+      return;
     }
     const endpoint = new URL("/api/dashboard/plugins/rescan", url);
     endpoint.searchParams.set("profile", profile);
     await fetch(endpoint, { signal: AbortSignal.timeout(2000) }).catch(() => {});
+  }
+  handle("memory-wiki", async (_e, on: unknown) => {
+    if (typeof on !== "boolean") throw new Error("invalid choice");
+    const result = await runEngine(["sunday", "memory", "wiki", on ? "on" : "off", "--yes"]);
+    if (result.ok) await rescanSundayPlugins();
+    return result;
   });
+  handle("sunday-rescan-plugins", () => rescanSundayPlugins());
   handle("memory-digest", (_e, on: unknown) => {
     if (typeof on !== "boolean") throw new Error("invalid choice");
     return runEngine(["sunday", "memory", "digest", on ? "on" : "off", "--yes"]);

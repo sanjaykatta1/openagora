@@ -21,6 +21,7 @@ const DIGEST = "hermes -p sunday -z \"OpenAgora digest…\" -s openagora-memory 
 export function MemorySettings(props: {
   onBackground: (state: BackgroundState) => void;
   onOpenPage: (route: string) => void;
+  onWikiChange?: (enabled: boolean) => void;
 }) {
   const [state, reload] = useEngine((b) => b.memory.state());
   const { run, busy } = useAction(reload);
@@ -43,19 +44,24 @@ export function MemorySettings(props: {
     confirm: "Turn off",
     run: () => bridge!.memory.off(),
   });
+  const toggleWiki = async (on: boolean) => {
+    const result = await bridge!.memory.wiki(on);
+    if (result.ok) props.onWikiChange?.(on);
+    return result;
+  };
   const askWikiOn = () => wiki && setAsking({
     title: "Enable Memory Wiki?",
-    text: "Adds a read-only Memory Wiki tab in Sunday’s dashboard with subject pages, daily logs from Sunday’s session history, and MEMORY.md / USER.md — zero extra model calls.",
+    text: "Adds a read-only Memory Wiki tab in Sunday’s dashboard with subject pages, daily logs from Sunday’s session history, and MEMORY.md / USER.md — zero extra model calls. If Sunday’s dashboard is already running, restart Sunday if its backend plugin routes do not load.",
     commands: wiki.enable_commands,
     confirm: "Enable",
-    run: () => bridge!.memory.wiki(true),
+    run: () => toggleWiki(true),
   });
   const askWikiOff = () => wiki && setAsking({
     title: "Disable Memory Wiki?",
-    text: "Removes the Memory Wiki tab from Sunday’s dashboard; Sunday’s sessions and memory files stay in Sunday’s profile.",
+    text: "Removes the Memory Wiki tab from Sunday’s dashboard; Sunday’s sessions and memory files stay in Sunday’s profile. Restart Sunday if you also want its backend plugin routes unloaded.",
     commands: wiki.disable_commands,
     confirm: "Disable",
-    run: () => bridge!.memory.wiki(false),
+    run: () => toggleWiki(false),
   });
   const askDigest = () => setAsking({
     title: "Keep Sunday’s memory up to date?",

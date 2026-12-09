@@ -19,19 +19,21 @@ use crate::manifest::Manifest;
 use crate::paths::Paths;
 use crate::sessions;
 use crate::state;
-use crate::sunday::{Hermes, MIN_VERSION, Version};
+use crate::sunday::{Hermes, Version};
 
 /// The memory providers OpenAgora sets up, with the Hermes version each
 /// needs (from Hermes's plugin catalog).
 pub const PROVIDERS: &[(&str, &str, Version)] =
-    &[("holographic", "Holographic", Version(0, 21, 5))];
+    &[("holographic", "Holographic", Version::release(0, 21, 5))];
 
 /// Official Hermes plugin that compiles a read-only Memory Wiki dashboard tab
 /// (`subjects`, `daily logs`, `MEMORY.md` / `USER.md`) from local `state.db`.
 pub const WIKI_CATALOG_ID: &str = "hermes-memory-wiki";
 pub const WIKI_PLUGIN_NAME: &str = "memory-wiki";
 pub const WIKI_ROUTE: &str = "/memory-wiki";
-pub const WIKI_NEEDS: Version = MIN_VERSION;
+/// First Hermes release carrying `hermes-memory-wiki`, `--yes-deps`, and
+/// live dashboard plugin API hot-mounting/rescan (`v0.21.6`).
+pub const WIKI_NEEDS: Version = Version::release(0, 21, 6);
 
 /// The skill the digest runs with.
 pub const DIGEST_SKILL: &str = "openagora-memory";

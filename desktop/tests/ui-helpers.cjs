@@ -98,7 +98,7 @@ function freshFakeState(overrides = {}) {
     memory: {
       provider: null, digest: false, sessions: [],
       wiki: {
-        installed: false, enabled: false, needs: '0.21.3', route: '/memory-wiki',
+        installed: false, enabled: false, needs: '0.21.6', route: '/memory-wiki',
         enable_commands: ['hermes -p sunday plugins install hermes-memory-wiki --enable --yes-deps'],
         disable_commands: ['hermes -p sunday plugins disable memory-wiki'],
       },
@@ -152,18 +152,40 @@ async function installFakeEngine(app, state) {
     const ok = { ok: true, stdout: '', stderr: '' };
     const semverOk = (v, min) => {
       const parse = (s) => {
-        const core = String(s).split(/[+-]/)[0].split('.');
+        const noBuild = String(s).split('+')[0];
+        const dash = noBuild.indexOf('-');
+        const coreStr = dash >= 0 ? noBuild.slice(0, dash) : noBuild;
+        const pre = dash >= 0 ? noBuild.slice(dash + 1) : null;
+        if (pre !== null && (!pre || pre.split('.').some((p) => !p))) return null;
+        const core = coreStr.split('.');
         if (core.length !== 3) return null;
         const nums = core.map((n) => (/^\d+$/.test(n) ? Number(n) : NaN));
-        return nums.every(Number.isFinite) ? nums : null;
+        return nums.every(Number.isFinite) ? { nums, pre } : null;
+      };
+      const cmpPre = (a, b) => {
+        const ap = a.split('.');
+        const bp = b.split('.');
+        for (let i = 0; i < Math.max(ap.length, bp.length); i++) {
+          if (i >= ap.length) return -1;
+          if (i >= bp.length) return 1;
+          const an = /^\d+$/.test(ap[i]);
+          const bn = /^\d+$/.test(bp[i]);
+          if (an && bn && Number(ap[i]) !== Number(bp[i])) return Number(ap[i]) - Number(bp[i]);
+          if (an !== bn) return an ? -1 : 1;
+          if (ap[i] !== bp[i]) return ap[i] < bp[i] ? -1 : 1;
+        }
+        return 0;
       };
       const a = parse(v);
       const b = parse(min);
       if (!a || !b) return null;
       for (let i = 0; i < 3; i++) {
-        if (a[i] !== b[i]) return a[i] > b[i];
+        if (a.nums[i] !== b.nums[i]) return a.nums[i] > b.nums[i];
       }
-      return true;
+      if (a.pre === null && b.pre === null) return true;
+      if (a.pre === null) return true;
+      if (b.pre === null) return false;
+      return cmpPre(a.pre, b.pre) >= 0;
     };
     const handle = (channel, fn) => { ipcMain.removeHandler(channel); ipcMain.handle(channel, fn); };
     handle('catalog', () => [listing(), ...f().extraApps]);
@@ -202,11 +224,15 @@ async function installFakeEngine(app, state) {
     });
     handle('stop', (_e, id) => { f().calls.push(['stop', id]); f().running = false; return ok; });
     handle('update-app', (_e, id) => { f().calls.push(['update-app', id]); f().version = '1.0.0'; return ok; });
-    handle('sunday-rescan-plugins', async (_e, url, profile) => {
-      f().calls.push(['sunday-rescan-plugins', url, profile]);
-      const endpoint = new URL('/api/dashboard/plugins/rescan', url);
-      endpoint.searchParams.set('profile', profile);
+    const rescanDashboard = async () => {
+      if (!f().running || !f().dashboardUrl) return;
+      const endpoint = new URL('/api/dashboard/plugins/rescan', f().dashboardUrl);
+      endpoint.searchParams.set('profile', 'sunday');
       await fetch(endpoint).catch(() => {});
+    };
+    handle('sunday-rescan-plugins', async () => {
+      f().calls.push(['sunday-rescan-plugins']);
+      await rescanDashboard();
     });
     handle('uninstall', (_e, id) => {
       f().calls.push(['uninstall', id]);
@@ -272,12 +298,13 @@ async function installFakeEngine(app, state) {
     handle('memory-state', () => f().memory);
     handle('memory-use', (_e, provider) => { f().calls.push(['memory-use', provider]); f().memory.provider = provider; return ok; });
     handle('memory-off', () => { f().calls.push(['memory-off']); f().memory.provider = null; return ok; });
-    handle('memory-wiki', (_e, on) => {
+    handle('memory-wiki', async (_e, on) => {
       f().calls.push(['memory-wiki', on]);
       const wiki = f().memory.wiki;
       wiki.installed = true;
       wiki.enabled = on;
       wiki.enable_commands = ['hermes -p sunday plugins enable memory-wiki'];
+      await rescanDashboard();
       return ok;
     });
     handle('memory-digest', (_e, on) => {

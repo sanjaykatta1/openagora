@@ -17,7 +17,7 @@ contextBridge.exposeInMainWorld("openagora", {
   updateApp: (id: string) => ipcRenderer.invoke("update-app", id),
   sundayStatus: () => ipcRenderer.invoke("sunday-status"),
   sundaySetup: (choice: string) => ipcRenderer.invoke("sunday-setup", choice),
-  sundayRescanPlugins: (url: string, profile: string) => ipcRenderer.invoke("sunday-rescan-plugins", url, profile),
+  sundayRescanPlugins: () => ipcRenderer.invoke("sunday-rescan-plugins"),
   sundayConnect: () => ipcRenderer.invoke("sunday-connect"),
   sundayDisconnect: () => ipcRenderer.invoke("sunday-disconnect"),
   answerConfirm: (id: string, allowed: boolean, choice?: string) => ipcRenderer.invoke("confirm-answer", id, allowed, choice),

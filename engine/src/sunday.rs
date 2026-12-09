@@ -21,7 +21,7 @@ use crate::state::{self, AgentProfile};
 /// The oldest Hermes with everything Sunday relies on: profiles whose clones
 /// leave messaging bots behind (`--clone-channels` to opt in), the per-profile
 /// dashboard (`dashboard --isolated`) and the dashboard pages Settings opens.
-pub const MIN_VERSION: Version = Version(0, 21, 3);
+pub const MIN_VERSION: Version = Version::release(0, 21, 3);
 
 /// The OpenAgora-managed part of Sunday's SOUL.md. Hermes reads SOUL.md once
 /// per session, so only text that never changes goes here; what changes is
@@ -54,10 +54,54 @@ const SLOW: Duration = Duration::from_secs(300);
 /// A one-shot turn of Sunday's, which may call tools for a while.
 const ONESHOT: Duration = Duration::from_secs(30 * 60);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Version(pub u32, pub u32, pub u32);
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Version {
+    pub major: u32,
+    pub minor: u32,
+    pub patch: u32,
+    pub pre: Option<String>,
+}
 
 impl Version {
+    pub const fn release(major: u32, minor: u32, patch: u32) -> Self {
+        Self {
+            major,
+            minor,
+            patch,
+            pre: None,
+        }
+    }
+
+    /// Parses a SemVer string (`1.0.0`, `1.0.0-rc.3`, `1.0.0+12.gabc`),
+    /// stripping build metadata (`+...`) and preserving pre-release tags so
+    /// `0.21.3-rc.1 < 0.21.3` per SemVer 2.0.0.
+    pub fn parse(raw: &str) -> Option<Version> {
+        let without_build = raw.split('+').next()?;
+        let (core, pre) = match without_build.split_once('-') {
+            Some((c, p)) => {
+                if p.is_empty() || p.split('.').any(str::is_empty) {
+                    return None;
+                }
+                (c, Some(p.to_string()))
+            }
+            None => (without_build, None),
+        };
+        let mut parts = core.split('.');
+        let mut number = || parts.next()?.parse::<u32>().ok();
+        let major = number()?;
+        let minor = number()?;
+        let patch = number()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        Some(Version {
+            major,
+            minor,
+            patch,
+            pre,
+        })
+    }
+
     /// Reads `hermes --version`, whose first line looks like
     /// `Hermes Agent v1.0.0 (2026.10.15)`, `Hermes Agent v1.0.0+12.gabc1234 (…)`
     /// `Hermes Agent v1.0.0-rc.1`, or `Hermes Agent v1.0.0 · stable`.
@@ -67,20 +111,58 @@ impl Version {
             .lines()
             .find_map(|line| line.trim().strip_prefix("Hermes Agent v"))?;
         let token = rest.split(|c: char| c.is_whitespace() || c == '(').next()?;
-        let core = token.split(['+', '-']).next()?;
-        let mut parts = core.split('.');
-        let mut number = || parts.next()?.parse::<u32>().ok();
-        let version = Version(number()?, number()?, number()?);
-        if parts.next().is_some() {
-            return None;
+        Self::parse(token)
+    }
+}
+
+fn cmp_prerelease(a: &str, b: &str) -> std::cmp::Ordering {
+    let mut ai = a.split('.');
+    let mut bi = b.split('.');
+    loop {
+        match (ai.next(), bi.next()) {
+            (None, None) => return std::cmp::Ordering::Equal,
+            (None, Some(_)) => return std::cmp::Ordering::Less,
+            (Some(_), None) => return std::cmp::Ordering::Greater,
+            (Some(x), Some(y)) => {
+                let ord = match (x.parse::<u64>(), y.parse::<u64>()) {
+                    (Ok(nx), Ok(ny)) => nx.cmp(&ny),
+                    (Ok(_), Err(_)) => std::cmp::Ordering::Less,
+                    (Err(_), Ok(_)) => std::cmp::Ordering::Greater,
+                    (Err(_), Err(_)) => x.cmp(y),
+                };
+                if ord != std::cmp::Ordering::Equal {
+                    return ord;
+                }
+            }
         }
-        Some(version)
+    }
+}
+
+impl Ord for Version {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (self.major, self.minor, self.patch)
+            .cmp(&(other.major, other.minor, other.patch))
+            .then_with(|| match (&self.pre, &other.pre) {
+                (None, None) => std::cmp::Ordering::Equal,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (Some(a), Some(b)) => cmp_prerelease(a, b),
+            })
+    }
+}
+
+impl PartialOrd for Version {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
     }
 }
 
 impl fmt::Display for Version {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}.{}.{}", self.0, self.1, self.2)
+        match &self.pre {
+            Some(pre) => write!(f, "{}.{}.{}-{}", self.major, self.minor, self.patch, pre),
+            None => write!(f, "{}.{}.{}", self.major, self.minor, self.patch),
+        }
     }
 }
 
@@ -136,13 +218,25 @@ impl Hermes {
         self.run(&all, timeout)
     }
 
+    /// Probes the installed Hermes version.
+    /// `Ok(None)` means Hermes exited 0 cleanly without a semver tag (e.g. a
+    /// dev checkout); `Err` indicates a transient command failure.
+    fn probe_version(&self) -> Result<Option<Version>> {
+        let out = self.run(&["--version"], QUICK)?;
+        if !out.status.success() {
+            bail!(
+                "hermes --version failed with status {}",
+                out.status.code().unwrap_or(-1)
+            );
+        }
+        Ok(Version::from_hermes_output(&String::from_utf8_lossy(
+            &out.stdout,
+        )))
+    }
+
     /// The installed version, or None if Hermes doesn't say.
     pub fn version(&self) -> Option<Version> {
-        let out = self.run(&["--version"], QUICK).ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        Version::from_hermes_output(&String::from_utf8_lossy(&out.stdout))
+        self.probe_version().ok().flatten()
     }
 
     /// Sunday's profile folder, as Hermes reports it, or None if the profile
@@ -298,6 +392,7 @@ impl Hermes {
 }
 
 fn parse_json_output(text: &str) -> serde_json::Result<serde_json::Value> {
+    let text = text.trim_start_matches('\u{feff}');
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return Ok(serde_json::Value::Null);
@@ -305,14 +400,19 @@ fn parse_json_output(text: &str) -> serde_json::Result<serde_json::Value> {
     if let Ok(val) = serde_json::from_str(trimmed) {
         return Ok(val);
     }
-    // Hermes can print a leading warning/notice line before a single- or multi-line JSON block.
+    // Hermes can emit leading or trailing warning/update lines around single-
+    // or multi-line JSON; require the parsed value to end on a line boundary.
     let mut pos = 0;
     for segment in text.split_inclusive('\n') {
-        let candidate = text[pos..].trim();
-        if !candidate.is_empty()
-            && let Ok(val) = serde_json::from_str(candidate)
-        {
-            return Ok(val);
+        let slice = text[pos..].trim_start_matches([' ', '\t']);
+        if !slice.is_empty() && !slice.starts_with(['\r', '\n']) {
+            let mut stream = serde_json::Deserializer::from_str(slice).into_iter();
+            if let Some(Ok(val)) = stream.next() {
+                let tail = slice[stream.byte_offset()..].trim_start_matches([' ', '\t']);
+                if tail.is_empty() || tail.starts_with(['\r', '\n']) {
+                    return Ok(val);
+                }
+            }
         }
         pos += segment.len();
     }
@@ -435,26 +535,86 @@ impl ProfileState {
 
 impl Report {
     pub fn version_ok(&self) -> Option<bool> {
-        self.version.map(|v| v >= MIN_VERSION)
+        self.version.as_ref().map(|v| v >= &MIN_VERSION)
     }
 }
 
-/// Reads Sunday's state, including Hermes's live installed version.
+fn binary_stamp(path: &Path) -> Option<state::BinaryStamp> {
+    let meta = fs::metadata(path).ok()?;
+    let modified = meta.modified().ok()?;
+    let (mtime_secs, mtime_nanos) = match modified.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => (i64::try_from(d.as_secs()).ok()?, d.subsec_nanos()),
+        Err(e) => {
+            let d = e.duration();
+            (-(i64::try_from(d.as_secs()).ok()?), d.subsec_nanos())
+        }
+    };
+    Some(state::BinaryStamp {
+        mtime_secs,
+        mtime_nanos,
+        len: meta.len(),
+    })
+}
+
+/// Reads Sunday's state, refreshing Hermes's installed version when the binary's
+/// `(mtime, len)` changed or no version has been recorded yet.
 pub fn report(engine: &Engine, m: &Manifest) -> Result<Report> {
     let hermes = Hermes::find(engine, m);
     let installed = engine.installed(&m.id)?;
     let saved = record(engine, m)?;
-    let version = hermes.as_ref().and_then(Hermes::version);
+    let parse_saved =
+        |r: &AgentProfile| r.version.as_deref().and_then(|v| Version::parse(v.trim()));
+    let needs_refresh = |r: &AgentProfile, stamp: &Option<state::BinaryStamp>| {
+        r.binary.is_none() || (stamp.is_some() && r.binary != *stamp)
+    };
+    let mut version = saved.as_ref().and_then(parse_saved);
     let (profile, dir) = match (&saved, &hermes) {
-        (Some(saved), Some(_)) if has_block(Path::new(&saved.dir)) => {
-            (ProfileState::Ready, Some(PathBuf::from(&saved.dir)))
+        (Some(saved_rec), Some(hermes)) if has_block(Path::new(&saved_rec.dir)) => {
+            let stamp = binary_stamp(hermes.path());
+            if needs_refresh(saved_rec, &stamp) {
+                let profile_file = engine.paths.agent_profile_file(&m.id);
+                let _guard = state::lock(&profile_file)?;
+                match record(engine, m)? {
+                    Some(mut current) if has_block(Path::new(&current.dir)) => {
+                        let current_stamp = binary_stamp(hermes.path());
+                        if needs_refresh(&current, &current_stamp) {
+                            match hermes.probe_version() {
+                                Ok(live) => {
+                                    current.version = live.as_ref().map(ToString::to_string);
+                                    current.binary = current_stamp;
+                                    state::write(&profile_file, &current)?;
+                                    version = live;
+                                }
+                                Err(_) => version = parse_saved(&current),
+                            }
+                        } else {
+                            version = parse_saved(&current);
+                        }
+                    }
+                    other => {
+                        version = match hermes.probe_version() {
+                            Ok(live) => live,
+                            Err(_) => other.as_ref().and_then(parse_saved),
+                        };
+                    }
+                }
+            }
+            (ProfileState::Ready, Some(PathBuf::from(&saved_rec.dir)))
         }
-        (_, None) => (ProfileState::Unknown, None),
-        (_, Some(hermes)) => match hermes.profile_dir()? {
-            Some(dir) if has_block(&dir) => (ProfileState::Ready, Some(dir)),
-            Some(dir) => (ProfileState::Foreign, Some(dir)),
-            None => (ProfileState::Missing, None),
-        },
+        (_, None) => {
+            version = None;
+            (ProfileState::Unknown, None)
+        }
+        (_, Some(hermes)) => {
+            if let Ok(live) = hermes.probe_version() {
+                version = live;
+            }
+            match hermes.profile_dir()? {
+                Some(dir) if has_block(&dir) => (ProfileState::Ready, Some(dir)),
+                Some(dir) => (ProfileState::Foreign, Some(dir)),
+                None => (ProfileState::Missing, None),
+            }
+        }
     };
     Ok(Report {
         hermes: hermes.map(|h| h.exe),
@@ -490,9 +650,11 @@ pub fn setup(
         Some(installed) => installed,
         None => engine.adopt(m)?,
     };
-    let version = hermes.version();
-    if let Some(v) = version
-        && v < MIN_VERSION
+    let probed = hermes.probe_version();
+    let probe_ok = probed.is_ok();
+    let version = probed.ok().flatten();
+    if let Some(ref v) = version
+        && v < &MIN_VERSION
     {
         bail!(
             "Sunday needs {} {MIN_VERSION} or later, and this computer has {v}. Update it with: openagora update {}",
@@ -535,16 +697,23 @@ pub fn setup(
         }
     };
     write_soul(&dir)?;
+    let profile_file = engine.paths.agent_profile_file(&m.id);
+    let _guard = state::lock(&profile_file)?;
     let profile = AgentProfile {
         deletion_pending: false,
         profile: hermes.profile.clone(),
         dir: dir.display().to_string(),
-        version: version.map(|v| v.to_string()),
+        version: version.as_ref().map(ToString::to_string),
+        binary: if probe_ok {
+            binary_stamp(hermes.path())
+        } else {
+            None
+        },
         set_up_at: state::now(),
         connected: previous.as_ref().is_some_and(|p| p.connected),
         hooks_auto_accept_before: previous.and_then(|p| p.hooks_auto_accept_before),
     };
-    state::write(&engine.paths.agent_profile_file(&m.id), &profile)?;
+    state::write(&profile_file, &profile)?;
     Ok(profile)
 }
 
@@ -647,8 +816,18 @@ pub fn connect(engine: &Engine, m: &Manifest) -> Result<Vec<String>> {
         &serde_json::Value::Array(dirs).to_string(),
     )?;
 
-    saved.connected = true;
-    state::write(&engine.paths.agent_profile_file(&m.id), &saved)?;
+    let profile_file = engine.paths.agent_profile_file(&m.id);
+    {
+        let _guard = state::lock(&profile_file)?;
+        if let Some(mut latest) = record(engine, m)? {
+            latest.connected = true;
+            latest.hooks_auto_accept_before = saved.hooks_auto_accept_before;
+            state::write(&profile_file, &latest)?;
+        } else {
+            saved.connected = true;
+            state::write(&profile_file, &saved)?;
+        }
+    }
     let others = match hermes.config_get("mcp_servers")? {
         Some(serde_json::Value::Object(servers)) => servers
             .keys()
@@ -662,7 +841,7 @@ pub fn connect(engine: &Engine, m: &Manifest) -> Result<Vec<String>> {
 
 /// Undoes `connect`, leaving every other setting in the profile as it is.
 pub fn disconnect(engine: &Engine, m: &Manifest) -> Result<()> {
-    let Some(mut saved) = record(engine, m)? else {
+    let Some(saved) = record(engine, m)? else {
         return Ok(());
     };
     let hermes = Hermes::find(engine, m).with_context(|| format!("{} is not installed", m.name))?;
@@ -690,9 +869,14 @@ pub fn disconnect(engine: &Engine, m: &Manifest) -> Result<()> {
             &serde_json::Value::Array(dirs).to_string(),
         )?;
     }
-    saved.connected = false;
-    saved.hooks_auto_accept_before = None;
-    state::write(&engine.paths.agent_profile_file(&m.id), &saved)
+    let profile_file = engine.paths.agent_profile_file(&m.id);
+    let _guard = state::lock(&profile_file)?;
+    if let Some(mut latest) = record(engine, m)? {
+        latest.connected = false;
+        latest.hooks_auto_accept_before = None;
+        state::write(&profile_file, &latest)?;
+    }
+    Ok(())
 }
 
 /// Called before the agent starts: its profile must exist, and its SOUL.md
@@ -719,11 +903,20 @@ pub fn prepare_start(engine: &Engine, m: &Manifest) -> Result<()> {
 
 /// Re-reads the version after an update.
 pub fn refresh_version(engine: &Engine, m: &Manifest) -> Result<()> {
-    let (Some(hermes), Some(mut saved)) = (Hermes::find(engine, m), record(engine, m)?) else {
+    let Some(hermes) = Hermes::find(engine, m) else {
         return Ok(());
     };
-    saved.version = hermes.version().map(|v| v.to_string());
-    state::write(&engine.paths.agent_profile_file(&m.id), &saved)
+    let profile_file = engine.paths.agent_profile_file(&m.id);
+    let _guard = state::lock(&profile_file)?;
+    let Some(mut saved) = record(engine, m)? else {
+        return Ok(());
+    };
+    if let Ok(live) = hermes.probe_version() {
+        saved.version = live.as_ref().map(ToString::to_string);
+        saved.binary = binary_stamp(hermes.path());
+        state::write(&profile_file, &saved)?;
+    }
+    Ok(())
 }
 
 /// Removes Sunday: deletes its profile with Hermes's own command, and nothing
@@ -733,6 +926,8 @@ pub fn remove_profile(engine: &Engine, m: &Manifest) -> Result<Option<String>> {
     if let Status::Running(_) = engine.status(&m.id)? {
         engine.stop(m)?;
     }
+    let profile_file = engine.paths.agent_profile_file(&m.id);
+    let _guard = state::lock(&profile_file)?;
     let saved = record(engine, m)?;
     let note = match Hermes::find(engine, m) {
         Some(hermes) => match hermes.profile_dir()? {
@@ -742,10 +937,11 @@ pub fn remove_profile(engine: &Engine, m: &Manifest) -> Result<Option<String>> {
                     let mut pending = saved.clone().unwrap_or(AgentProfile {
                         deletion_pending: true, profile: hermes.profile.clone(),
                         dir: dir.display().to_string(), version: None,
+                        binary: None,
                         set_up_at: state::now(), connected: false, hooks_auto_accept_before: None,
                     });
                     pending.deletion_pending = true;
-                    state::write(&engine.paths.agent_profile_file(&m.id), &pending)?;
+                    state::write(&profile_file, &pending)?;
                     hermes.purge_identity()?;
                 }
                 None
@@ -771,7 +967,7 @@ pub fn remove_profile(engine: &Engine, m: &Manifest) -> Result<Option<String>> {
             )
         }),
     };
-    state::remove(&engine.paths.agent_profile_file(&m.id))?;
+    state::remove(&profile_file)?;
     Ok(note)
 }
 
@@ -782,29 +978,36 @@ mod tests {
     #[test]
     fn reads_hermes_versions() {
         let read = |s: &str| Version::from_hermes_output(s);
+        let rel = Version::release;
         assert_eq!(
             read("Hermes Agent v0.21.6 (2026.9.24)\nInstall directory: /x"),
-            Some(Version(0, 21, 6))
+            Some(rel(0, 21, 6))
         );
         assert_eq!(
             read("Hermes Agent v0.21.6+12.gabc1234 (2026.9.24) · upstream abc"),
-            Some(Version(0, 21, 6))
+            Some(rel(0, 21, 6))
         );
-        assert_eq!(read("Hermes Agent v1.0.0 · stable"), Some(Version(1, 0, 0)));
-        assert_eq!(
-            read("Hermes Agent v1.0.0-rc.3 (2026.10.15) · canary"),
-            Some(Version(1, 0, 0))
+        assert_eq!(read("Hermes Agent v1.0.0 · stable"), Some(rel(1, 0, 0)));
+        let rc = read("Hermes Agent v1.0.0-rc.3 (2026.10.15) · canary").unwrap();
+        assert_eq!(rc.to_string(), "1.0.0-rc.3");
+        assert!(rc < rel(1, 0, 0) && rc > MIN_VERSION);
+        let dev = read("Hermes Agent v1.0.0-dev+4.gabc1234").unwrap();
+        assert_eq!(dev.to_string(), "1.0.0-dev");
+        let old_rc = read("Hermes Agent v0.21.3-rc.1 (2026.9.14)").unwrap();
+        assert_eq!(old_rc.to_string(), "0.21.3-rc.1");
+        assert!(old_rc < MIN_VERSION);
+        assert!(
+            read("Hermes Agent v1.0.0-alpha.2").unwrap()
+                < read("Hermes Agent v1.0.0-alpha.10").unwrap()
         );
-        assert_eq!(
-            read("Hermes Agent v1.0.0-dev+4.gabc1234"),
-            Some(Version(1, 0, 0))
-        );
-        assert_eq!(read("Hermes Agent v1.2.3 · stable"), Some(Version(1, 2, 3)));
+        assert_eq!(read("Hermes Agent v1.2.3 · stable"), Some(rel(1, 2, 3)));
         assert_eq!(read("Hermes Agent vgit.abc1234 (2026.9.24)"), None);
         assert_eq!(read("Hermes Agent vunknown (2026.10.15)"), None);
+        assert_eq!(read("Hermes Agent v1.0.0-"), None);
+        assert_eq!(read("Hermes Agent v1.0.0-rc..1"), None);
         assert_eq!(read("Hermes Agent v1.0.0.1"), None);
         assert_eq!(read("something else"), None);
-        assert!(Version(0, 21, 2) < MIN_VERSION && Version(1, 0, 0) > MIN_VERSION);
+        assert!(rel(0, 21, 2) < MIN_VERSION && rel(1, 0, 0) > MIN_VERSION);
     }
 
     #[test]
@@ -821,7 +1024,23 @@ mod tests {
             parse_json_output("Notice: migrated key\n{\n  \"enabled\": true\n}\n").unwrap(),
             serde_json::json!({"enabled": true})
         );
+        assert_eq!(
+            parse_json_output("[\n  \"memory-wiki\"\n]\nUpdate available: run 'hermes update'\n")
+                .unwrap(),
+            serde_json::json!(["memory-wiki"])
+        );
+        assert_eq!(
+            parse_json_output(
+                "2 warnings emitted\n{\n  \"enabled\": true\n}\nUpdate available: v1.0.1\n"
+            )
+            .unwrap(),
+            serde_json::json!({"enabled": true})
+        );
         assert_eq!(parse_json_output("   \n").unwrap(), serde_json::Value::Null);
+        assert_eq!(
+            parse_json_output("\u{feff}{\"ok\": true}\n").unwrap(),
+            serde_json::json!({"ok": true})
+        );
         assert!(parse_json_output("not valid json\nstill invalid").is_err());
     }
 

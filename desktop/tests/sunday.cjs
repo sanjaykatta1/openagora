@@ -110,12 +110,14 @@ async function existingHermesUser(dashboard) {
   assert.deepEqual(session.errors, []);
   await app.close();
 
-  // Starting fresh is the other choice.
-  session = await launch({ directory, fake: freshFakeState({ present: true, setup: 'missing', dashboardUrl: dashboard.url }) });
+  // Starting fresh is the other choice; pre-release `0.21.3-rc.1` is rejected as < 0.21.3.
+  session = await launch({ directory, fake: freshFakeState({ present: true, version: '0.21.3-rc.1', setup: 'missing', dashboardUrl: dashboard.url }) });
+  await session.page.getByText(/Hermes 0\.21\.3-rc\.1 is installed; Sunday needs 0\.21\.3 or later/).waitFor();
+  await session.page.getByRole('button', { name: 'Update Hermes' }).click();
   await session.page.getByRole('radio', { name: 'Start fresh' }).check();
   await session.page.getByRole('button', { name: 'Set up Sunday' }).click();
-  await waitFor(async () => (await fakeCalls(session.app)).length >= 2, 'setup');
-  assert.deepEqual((await fakeCalls(session.app))[0], ['sunday-setup', 'fresh']);
+  await waitFor(async () => (await fakeCalls(session.app)).length >= 3, 'setup');
+  assert.deepEqual((await fakeCalls(session.app)).slice(0, 2), [['update-app', 'hermes'], ['sunday-setup', 'fresh']]);
   await session.app.close();
 }
 

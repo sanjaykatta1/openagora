@@ -645,7 +645,7 @@ fn sunday_keeps_what_it_remembers_and_a_digest_keeps_it_fresh() {
         json!({
             "installed": false,
             "enabled": false,
-            "needs": "0.21.3",
+            "needs": "0.21.6",
             "route": "/memory-wiki",
             "enable_commands": ["hermes -p sunday plugins install hermes-memory-wiki --enable --yes-deps"],
             "disable_commands": ["hermes -p sunday plugins disable memory-wiki"],
@@ -858,13 +858,13 @@ fn memory_wiki_installs_enables_disables_and_reenables_on_sunday_only() {
     );
     assert!(!env.sunday_dir().join("plugins/memory-wiki").exists());
 
-    // Enforces minimum Hermes version cleanly.
-    env.set_hermes_version("0.20.2");
+    // Enforces minimum Hermes version cleanly (`0.21.6`).
+    env.set_hermes_version("0.21.5");
     let too_old = env.run(&["sunday", "memory", "wiki", "on", "--yes"]);
     assert!(!too_old.status.success());
     let err = String::from_utf8_lossy(&too_old.stderr);
     assert!(
-        err.contains("Memory Wiki needs Hermes 0.21.3 or later"),
+        err.contains("Memory Wiki needs Hermes 0.21.6 or later"),
         "{err}"
     );
     env.set_hermes_version("1.0.0");

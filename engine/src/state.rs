@@ -26,6 +26,13 @@ pub struct Installed {
     pub clean: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BinaryStamp {
+    pub mtime_secs: i64,
+    pub mtime_nanos: u32,
+    pub len: u64,
+}
+
 /// The personal agent's own profile, once OpenAgora has set it up.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentProfile {
@@ -35,8 +42,12 @@ pub struct AgentProfile {
     pub profile: String,
     /// The profile's folder, as the agent reported it.
     pub dir: String,
-    /// The agent version seen at setup or update, if it could be read.
+    /// The agent version seen at setup, update, or live refresh, if known.
     pub version: Option<String>,
+    /// Binary metadata `(mtime, len)` matching `version`, so status polls avoid
+    /// re-spawning the binary until it changes.
+    #[serde(default)]
+    pub binary: Option<BinaryStamp>,
     pub set_up_at: u64,
     /// The profile uses OpenAgora's MCP gateway, per-reply hook and skills.
     #[serde(default)]
@@ -122,5 +133,113 @@ pub fn remove(path: &Path) -> Result<()> {
             Err(e).with_context(|| format!("removing {}", path.display()))
         }
         _ => Ok(()),
+    }
+}
+
+/// Exclusive advisory lock on a sibling `<path>.lock` file, serializing
+/// read-modify-write cycles across threads and processes.
+pub struct FileLock {
+    file: fs::File,
+}
+
+pub fn lock(path: &Path) -> Result<FileLock> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
+    let mut lock_os = path.as_os_str().to_os_string();
+    lock_os.push(".lock");
+    let lock_path = std::path::PathBuf::from(lock_os);
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .with_context(|| format!("opening {}", lock_path.display()))?;
+    FileLock::acquire(file)
+}
+
+#[cfg(unix)]
+impl FileLock {
+    fn acquire(file: fs::File) -> Result<Self> {
+        use std::os::unix::io::AsRawFd;
+        loop {
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+            if rc == 0 {
+                return Ok(Self { file });
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() != std::io::ErrorKind::Interrupted {
+                return Err(err).context("locking state file");
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        use std::os::unix::io::AsRawFd;
+        unsafe {
+            libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
+#[cfg(windows)]
+impl FileLock {
+    fn acquire(file: fs::File) -> Result<Self> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::LockFile;
+        let handle = file.as_raw_handle();
+        for _ in 0..1000 {
+            let ok = unsafe { LockFile(handle, 0, 0, u32::MAX, u32::MAX) };
+            if ok != 0 {
+                return Ok(Self { file });
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        Err(std::io::Error::last_os_error()).context("locking state file")
+    }
+}
+
+#[cfg(windows)]
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::UnlockFile;
+        unsafe {
+            UnlockFile(self.file.as_raw_handle(), 0, 0, u32::MAX, u32::MAX);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn lock_serializes_concurrent_updates() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("profile.toml");
+        let active = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let p = target.clone();
+            let active = active.clone();
+            handles.push(std::thread::spawn(move || {
+                for _ in 0..10 {
+                    let _guard = lock(&p).unwrap();
+                    assert_eq!(active.fetch_add(1, Ordering::SeqCst), 0);
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    assert_eq!(active.fetch_sub(1, Ordering::SeqCst), 1);
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
     }
 }

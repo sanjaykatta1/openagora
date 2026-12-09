@@ -51,7 +51,7 @@ async function run() {
       memory: {
         provider: null, digest: false,
         wiki: {
-          installed: false, enabled: false, needs: '0.21.3', route: '/memory-wiki',
+          installed: false, enabled: false, needs: '0.21.6', route: '/memory-wiki',
           enable_commands: ['hermes -p sunday plugins install hermes-memory-wiki --enable --yes-deps'],
           disable_commands: ['hermes -p sunday plugins disable memory-wiki'],
         },
@@ -185,12 +185,22 @@ async function run() {
   );
   await page.getByRole('button', { name: /^Settings/ }).click();
   await page.getByRole('tab', { name: 'Memory' }).click();
+  const rescansBeforeOff = dashboard.requests.filter((r) => r === '/api/dashboard/plugins/rescan?profile=sunday').length;
   await wikiSwitch.click();
   const wikiDisable = page.getByRole('dialog', { name: 'Disable Memory Wiki?' });
   assert.match(await wikiDisable.innerText(), /hermes -p sunday plugins disable memory-wiki/);
   await wikiDisable.getByRole('button', { name: 'Disable', exact: true }).click();
   await waitFor(async () => !(await wikiSwitch.isChecked()), 'Memory Wiki to show as off');
   assert.deepEqual(await last(), ['memory-wiki', false]);
+  await waitFor(
+    () => dashboard.requests.filter((r) => r === '/api/dashboard/plugins/rescan?profile=sunday').length > rescansBeforeOff,
+    'dashboard plugin rescan after disabling Memory Wiki',
+  );
+  // Returning to Sunday resets the disabled `/memory-wiki` route back to `/`.
+  await page.getByRole('button', { name: 'Sunday', exact: true }).click();
+  await waitFor(() => dashboard.requests.at(-1) === '/?profile=sunday', 'Sunday dashboard to leave /memory-wiki after disabling');
+  await page.getByRole('button', { name: /^Settings/ }).click();
+  await page.getByRole('tab', { name: 'Memory' }).click();
 
   // Re-enabling an installed Memory Wiki plugin shows `plugins enable memory-wiki`.
   await wikiSwitch.click();

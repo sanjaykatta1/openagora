@@ -15,6 +15,10 @@ for name in "${secret_names[@]}"; do
   [[ -z ${!name:-} ]] || present=$((present + 1))
 done
 if [[ $present -eq 0 ]]; then
+  if [[ ${OPENAGORA_REQUIRE_SIGNING:-false} == true ]]; then
+    echo 'This build may be published, but the macOS signing secrets are absent: refusing to build it unsigned.' >&2
+    exit 1
+  fi
   echo 'All macOS signing secrets are absent: building UNSIGNED (expected on forks).'
   [[ -z ${GITHUB_OUTPUT:-} ]] || echo 'signed=false' >> "$GITHUB_OUTPUT"
   [[ -z ${GITHUB_OUTPUT:-} ]] || echo 'notarized=false' >> "$GITHUB_OUTPUT"

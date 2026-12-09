@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use crate::apps::{Engine, Status};
+use crate::apps::Status;
 use crate::audit::Entry;
 use crate::broker::{self, Scope};
 use crate::capture::SUNDAY;
@@ -28,7 +28,7 @@ impl Gateway {
     /// Apps that take work through a push adapter, with their port while they
     /// run.
     pub(crate) fn push_apps(&self) -> Vec<(Manifest, u16)> {
-        let (Ok(catalog), Ok(engine)) = (self.catalog(), Engine::new()) else {
+        let (Ok(catalog), Ok(engine)) = (self.catalog(), self.engine()) else {
             return Vec::new();
         };
         catalog
@@ -49,13 +49,13 @@ impl Gateway {
 
     /// One app's own tools, from the cache or the app.
     fn tools_of(&self, m: &Manifest, port: u16) -> Vec<Value> {
-        let usable = crate::connections::get(&self.paths, &m.id)
+        let Some(conn) = crate::connections::get(&self.paths, &m.id)
             .ok()
             .flatten()
-            .is_some_and(|c| c.usable());
-        if !usable {
+            .filter(|c| c.usable())
+        else {
             return Vec::new();
-        }
+        };
         {
             let cache = self.app_tools.lock().unwrap();
             if let Some((at, tools)) = cache.get(&m.id) {
@@ -64,7 +64,20 @@ impl Gateway {
                 }
             }
         }
-        let tools = t3::app_tools(&self.paths, &m.id, port)
+        let client = self.t3_client(&m.id, port, &conn.access_token);
+        let raw_tools = t3::app_tools_with_client(&self.paths, &m.id, &client);
+        if raw_tools.is_none() {
+            // If signing out cleared the grant or the app closed the session,
+            // make sure the next check doesn't reuse an invalidated session.
+            if crate::connections::get(&self.paths, &m.id)
+                .ok()
+                .flatten()
+                .is_none_or(|c| !c.usable())
+            {
+                self.drop_t3_client(&m.id);
+            }
+        }
+        let tools = raw_tools
             .map(|tools| t3::passthrough_tools(&m.id, &m.name, &tools))
             .unwrap_or_default();
         self.app_tools
@@ -85,6 +98,7 @@ impl Gateway {
     /// Forgets the apps' tool lists, after a connection changed.
     pub(crate) fn app_tools_changed(&self) {
         self.app_tools.lock().unwrap().clear();
+        self.t3_clients.lock().unwrap().clear();
         self.tools_changed();
     }
 
@@ -115,7 +129,30 @@ impl Gateway {
                 return Some(ToolResult::text(why));
             }
         }
-        let result = match t3::call_app_tool(&self.paths, &m.id, port, tool, arguments.clone()) {
+        let call_result = match crate::connections::get(&self.paths, &m.id)
+            .ok()
+            .flatten()
+            .filter(|c| c.usable())
+        {
+            Some(conn) => {
+                let t3_client = self.t3_client(&m.id, port, &conn.access_token);
+                t3::call_app_tool_with_client(
+                    &self.paths,
+                    &m.id,
+                    &t3_client,
+                    tool,
+                    arguments.clone(),
+                )
+            }
+            None => {
+                self.drop_t3_client(&m.id);
+                Err(anyhow::anyhow!(
+                    "OpenAgora isn't connected to {} any more",
+                    m.id
+                ))
+            }
+        };
+        let result = match call_result {
             Ok(result) => {
                 let content = result["content"].as_array().cloned().unwrap_or_default();
                 let is_error = result["isError"] == true;
@@ -128,6 +165,13 @@ impl Gateway {
                 }
             }
             Err(e) => {
+                if crate::connections::get(&self.paths, &m.id)
+                    .ok()
+                    .flatten()
+                    .is_none_or(|c| !c.usable())
+                {
+                    self.drop_t3_client(&m.id);
+                }
                 entry.outcome = format!("failed: {e:#}");
                 ToolResult::error(format!("{e:#}"))
             }
@@ -218,7 +262,7 @@ impl Gateway {
                     .is_some_and(|a| a.mcp.auth == McpAuth::Oauth)
             })
             .ok_or_else(|| format!("{id:?} isn't an app OpenAgora connects to"))?;
-        let engine = Engine::new().map_err(|e| format!("{e:#}"))?;
+        let engine = self.engine().map_err(|e| format!("{e:#}"))?;
         let port = match engine.status(&m.id) {
             Ok(Status::Running(r)) => r.port,
             _ => None,

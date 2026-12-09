@@ -1,14 +1,13 @@
 ---
 name: openagora-memory
-description: Answer from what the user did in their coding agents (Claude Code, Codex, OpenCode, T3 Code) through OpenAgora, and remember their decisions across apps and sessions.
-version: 1.0.0
+description: "Recall the user's coding-agent sessions via OpenAgora (Claude Code, Codex, Gemini CLI, OpenCode, T3 Code) and remember their decisions across apps and sessions."
+version: 1.1.0
 author: OpenAgora
 license: MIT
 metadata:
   hermes:
     category: openagora
     tags: [openagora, memory, coding agents, sessions]
-    requires_tools: [mcp__openagora__coding_activity]
 ---
 
 # Remembering across apps and coding agents
@@ -19,12 +18,15 @@ Holographic, the `fact_store` tool: `add` a fact, `search` before you answer).
 OpenAgora lets you look up what the user did in their coding agents, so you
 don't need to copy it: each agent stays the source of truth.
 
-Your tools on the `openagora` MCP server (`mcp__openagora__<tool>` in Hermes):
+Your tools on the `openagora` MCP server (`mcp__openagora__<tool>` in Hermes; when they aren't in your tool list, Hermes deferred them, so load them with `tool_describe` and run them with `tool_call`):
 
 | Tool | Use it to |
 |---|---|
-| `coding_activity` | list the user's sessions in Claude Code, Codex, OpenCode and T3 Code since a time ("today", "yesterday", a date or a time): project, when, what they asked, the last answer |
-| `coding_session` | read one session in full: every prompt and the agent's answers |
+| `coding_activity` | list the user's sessions in Claude Code, Codex, Gemini CLI, OpenCode and T3 Code since a time ("today", "yesterday", a date or a time): project, when, what they asked, the last answer |
+| `coding_session` | read one session in full (tail-first so latest messages fit): prompts and the agent's answers |
+| `project_list` | list canonical projects (pinned folders + auto-discovered repos with git worktrees merged) |
+| `project_brief` | inspect one project's git branch, dirty working tree, recent commits, CLAUDE.md/AGENTS.md/README excerpts, and recent sessions |
+| `project_search` | search indexed coding sessions (prompts, touched files, branches, errors) and git commits |
 
 OpenAgora asks the user, in its own window, before you read an agent's
 sessions, unless they always allow it. If they say no, don't ask again unless

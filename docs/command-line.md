@@ -151,7 +151,7 @@ nothing happens. Sunday can't update, stop or remove itself this way.
 
 Sunday sees a window only when you press Sunday's shortcut in OpenAgora's
 desktop app, or Sunday asks, and only for apps you allowed. These commands show
-and change the same settings as **Settings → What Sunday can see**.
+and change the same settings as **Settings → Privacy**.
 
 ```sh
 openagora focus                          # the windows in front, front first, and whether Sunday may see each
@@ -189,7 +189,7 @@ Off unless you turn it on. While it's on and OpenAgora runs, OpenAgora keeps
 what apps you always allowed Sunday to see show (a picture and the window's
 text, on each switch and every few minutes while you stay) on this computer,
 for Sunday to search with `history_search` and `history_get`. The same as
-**Settings → Background mode**:
+background mode in **Settings → Memory**:
 
 ```sh
 openagora background                     # on or off, and how much it kept
@@ -250,6 +250,8 @@ openagora sessions revoke claude-code
 openagora sunday memory                    # Sunday's memory, the digest, which sessions Sunday may read
 openagora sunday memory use holographic    # long-term memory, with Hermes's own commands (asks first)
 openagora sunday memory off                # back to Hermes's built-in memory
+openagora sunday memory wiki on            # browse compiled subject pages & daily logs in dashboard (asks first)
+openagora sunday memory wiki off
 openagora sunday memory digest on          # every 2 hours, Sunday saves what's worth remembering (asks first)
 openagora sunday memory digest off
 ```
@@ -257,7 +259,12 @@ openagora sunday memory digest off
 Sunday answers "what did I do in my coding sessions today?" from the same
 sessions, after asking you in OpenAgora's window. Holographic is installed with
 `hermes -p sunday plugins install holographic` and `hermes -p sunday memory
-setup holographic`, for Sunday's profile only. The digest runs while OpenAgora
+setup holographic`, for Sunday's profile only. Memory Wiki (Hermes 0.21.6 or
+later) installs/enables the official `hermes-memory-wiki` plugin on Sunday's
+profile to browse compiled subjects, daily logs, and `MEMORY.md`/`USER.md` in
+Sunday's dashboard (`/memory-wiki`) with zero model calls (restart Sunday if its
+dashboard was already running and backend plugin routes need to reload/unload).
+The digest runs while OpenAgora
 runs, as one turn of Sunday's (`hermes -p sunday -z …`) with only its memory and
 OpenAgora's tools.
 

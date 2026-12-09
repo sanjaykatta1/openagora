@@ -126,12 +126,23 @@ export interface BackgroundStatus {
   newest?: number;
 }
 
+/** Official Memory Wiki plugin (`hermes-memory-wiki`) state for Sunday's profile. */
+export interface WikiState {
+  installed: boolean;
+  enabled: boolean;
+  needs: string;
+  route: string;
+  enable_commands: string[];
+  disable_commands: string[];
+}
+
 /** Sunday's memory; mirrors `openagora sunday memory status --json`. */
 export interface MemoryState {
   /** The memory provider Hermes uses for Sunday, or null for built-in only. */
   provider: string | null;
   /** Providers OpenAgora sets up, with Hermes's commands for each, shown before they run. */
   providers: { id: string; name: string; needs: string; commands: string[] }[];
+  wiki: WikiState;
   digest: boolean;
   /** Seconds since the epoch. */
   digest_last_run?: number;
@@ -203,10 +214,153 @@ export interface DeskFile {
 
 export type ScreenAccess = "granted" | "denied" | "not-determined" | "restricted" | "unknown" | "not-needed";
 
+export interface DeskTrayItem {
+  id: string;
+  kind: "screenshot" | "image" | "text" | "link" | "file";
+  mime: string;
+  source: { app: string; window?: string | null };
+  created_at: number;
+  expires_at: number;
+  size: number;
+  width?: number | null;
+  height?: number | null;
+  name?: string | null;
+  preview_text?: string;
+  preview_data_url?: string;
+}
+
+export interface ProjectInfo {
+  id: string;
+  name: string;
+  root: string;
+  pinned: boolean;
+  exists: boolean;
+  branch?: string | null;
+  worktrees: string[];
+  sources: string[];
+  session_count: number;
+  last_activity: number;
+}
+
+export interface ProjectBrief {
+  project: ProjectInfo;
+  dirty_files: string[];
+  recent_commits: { sha: string; author_ts: number; subject: string }[];
+  docs: { file: string; excerpt: string }[];
+  recent_sessions: {
+    agent: string;
+    session_id: string;
+    title: string;
+    branch?: string | null;
+    updated_at: number;
+    touched_files: string[];
+    errors: string[];
+    outcome?: string | null;
+  }[];
+  skipped_agents?: string[];
+}
+
+export interface ProjectSearchResults {
+  query: string;
+  project?: string | null;
+  sessions: {
+    agent: string;
+    session_id: string;
+    canonical_root: string;
+    project_name: string;
+    title: string;
+    branch?: string | null;
+    updated_at: number;
+    snippet: string;
+    touched_files: string[];
+    errors: string[];
+  }[];
+  commits: {
+    canonical_root: string;
+    project_name: string;
+    sha: string;
+    author_ts: number;
+    subject: string;
+    snippet: string;
+  }[];
+  skipped_agents?: string[];
+}
+
+export interface AcpStatus {
+  state: "stopped" | "starting" | "ready" | "unavailable" | "error";
+  available: boolean;
+  error: string | null;
+  protocolVersion: number | null;
+  agentInfo: { name: string; version?: string; title?: string } | null;
+}
+
+export interface AcpModelOption {
+  modelId: string;
+  name?: string;
+  description?: string;
+}
+
+export interface AcpModeOption {
+  id: string;
+  name?: string;
+  description?: string;
+}
+
+export interface AcpSessionInfo {
+  sessionId: string;
+  cwd: string;
+  title?: string | null;
+  updatedAt?: string | null;
+}
+
+export interface AcpSessionState {
+  sessionId: string;
+  models?: { currentModelId: string; availableModels: AcpModelOption[] };
+  modes?: { currentModeId: string; availableModes: AcpModeOption[] };
+}
+
+export interface AcpPermissionOption {
+  optionId: string;
+  kind: string;
+  name: string;
+}
+
+export interface AcpPermissionRequest {
+  requestId: string;
+  sessionId: string;
+  toolCall: {
+    toolCallId: string;
+    title?: string;
+    kind?: string;
+    status?: string;
+    rawInput?: unknown;
+    content?: unknown[];
+  };
+  options: AcpPermissionOption[];
+}
+
+export type AcpContentBlock =
+  | { type: "text"; text: string }
+  | { type: "image"; data: string; mimeType: string }
+  | { type: "resource_link"; uri: string; name?: string };
+
+export interface AcpUpdateNotification {
+  sessionId: string;
+  update: Record<string, unknown>;
+}
+
+export interface PanelBounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
 export interface DesktopSettings {
   version: 1;
   shortcut: string;
   keepRunning: boolean;
+  panelBounds?: PanelBounds;
 }
 
 /** OpenAgora's own settings on this computer, and what the system allows. */
@@ -276,9 +430,14 @@ export interface TabEvent {
   description?: string;
 }
 
+export interface SettingsSnapshot {
+  broker: BrokerState;
+  background: BackgroundStatus;
+  audit: AuditEntry[];
+}
+
 export interface Bridge {
   platform: string;
-  agentAvailability(id: string): Promise<{ detected: boolean; launchable: boolean }>;
   launchAgent(id: string, action: string): Promise<void>;
   agentPreferences(): Promise<AgentPreferences>;
   saveAgentPreferences(value: AgentPreferences): Promise<AgentPreferences>;
@@ -291,12 +450,14 @@ export interface Bridge {
   updateApp(id: string): Promise<EngineResult>;
   sundayStatus(): Promise<SundayStatus>;
   sundaySetup(choice: SundaySetupChoice): Promise<EngineResult>;
+  sundayRescanPlugins(): Promise<void>;
   sundayConnect(): Promise<EngineResult>;
   sundayDisconnect(): Promise<EngineResult>;
   answerConfirm(id: string, allowed: boolean, choice?: string): Promise<void>;
   onConfirm(callback: (request: ConfirmRequest) => void): () => void;
   onConfirmDone(callback: (id: string) => void): () => void;
   onOpenApp(callback: (id: string) => void): () => void;
+  onDialogEscape(callback: () => void): () => void;
   /** App tabs. OpenAgora's main process owns each app's page; this page only
    *  says where it shows one, so a tab can pop out and back without reloading. */
   tabs: {
@@ -309,7 +470,6 @@ export interface Bridge {
     showWindow(id: string): Promise<void>;
     reload(id: string): Promise<void>;
     close(id: string): Promise<void>;
-    url(id: string): Promise<string | null>;
     /** Apps popped out into their own windows (they outlive the main window). */
     popped(): Promise<string[]>;
     onEvent(callback: (event: TabEvent) => void): () => void;
@@ -322,8 +482,36 @@ export interface Bridge {
     onState(callback: (state: ShortcutState) => void): () => void;
   };
   desk: {
+    list(): Promise<{ items: DeskTrayItem[] }>;
+    remove(id: string): Promise<{ removed: boolean }>;
     addClipboard(): Promise<{ id: string }>;
     addFiles(files: DeskFile[]): Promise<{ id: string }[]>;
+    onChanged(callback: () => void): () => void;
+  };
+  projects: {
+    list(): Promise<{ projects: ProjectInfo[] }>;
+    add(path?: string, name?: string): Promise<{ project?: ProjectInfo; canceled?: boolean }>;
+    remove(project: string): Promise<{ removed: boolean }>;
+    brief(project: string): Promise<{ brief: ProjectBrief }>;
+    search(query: string, project?: string, limit?: number): Promise<{ results: ProjectSearchResults }>;
+    onChanged(callback: () => void): () => void;
+  };
+  acp: {
+    status(): Promise<AcpStatus>;
+    start(): Promise<AcpStatus>;
+    globalCwd(): Promise<string>;
+    listSessions(cwd?: string, cursor?: string): Promise<{ sessions: AcpSessionInfo[]; nextCursor?: string }>;
+    newSession(cwd?: string): Promise<AcpSessionState>;
+    loadSession(sessionId: string, cwd?: string): Promise<AcpSessionState | null>;
+    prompt(sessionId: string, prompt: AcpContentBlock[]): Promise<{ stopReason?: string }>;
+    cancel(sessionId: string): Promise<void>;
+    setModel(sessionId: string, modelId: string): Promise<void>;
+    setMode(sessionId: string, modeId: string): Promise<void>;
+    answerPermission(requestId: string, optionId: string | null): Promise<boolean>;
+    onStatus(callback: (status: AcpStatus) => void): () => void;
+    onUpdate(callback: (notification: AcpUpdateNotification) => void): () => void;
+    onPermission(callback: (request: AcpPermissionRequest) => void): () => void;
+    onPermissionDone(callback: (requestId: string) => void): () => void;
   };
   desktopSettings(): Promise<DesktopState>;
   saveDesktopSettings(value: DesktopSettings): Promise<DesktopState>;
@@ -340,6 +528,12 @@ export interface Bridge {
   };
   /** The newest entries of the audit log, oldest first. */
   auditLog(): Promise<AuditEntry[]>;
+  settingsSnapshot?(): Promise<SettingsSnapshot | null>;
+  daemonPush?(): Promise<boolean>;
+  onCatalogChanged?(callback: () => void): () => void;
+  onSundayChanged?(callback: () => void): () => void;
+  onBackgroundChanged?(callback: () => void): () => void;
+  onDaemonCapabilities?(callback: (push: boolean) => void): () => void;
   background: {
     indicator(): Promise<BackgroundState>;
     status(): Promise<BackgroundStatus>;
@@ -354,6 +548,7 @@ export interface Bridge {
     state(): Promise<MemoryState>;
     use(provider: string): Promise<EngineResult>;
     off(): Promise<EngineResult>;
+    wiki(on: boolean): Promise<EngineResult>;
     digest(on: boolean): Promise<EngineResult>;
     revokeSessions(agent: string): Promise<EngineResult>;
   };
@@ -385,3 +580,7 @@ export const bridge: Bridge | null = window.openagora ?? null;
 
 export const osName = (platform: string | undefined): string =>
   ({ darwin: "macOS", win32: "Windows", linux: "Linux" })[platform ?? ""] ?? "this computer";
+
+/** An error's own words, without Electron's "Error invoking remote method" wrapper. */
+export const errorText = (e: unknown): string =>
+  (e instanceof Error ? e.message : String(e)).replace(/^Error invoking remote method '[^']+': (Error: )?/, "");

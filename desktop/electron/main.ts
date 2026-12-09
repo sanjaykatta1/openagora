@@ -3,20 +3,22 @@
 // Sunday's shortcut and panel, and the menu bar or tray icon that keeps
 // OpenAgora running after its window closes.
 
-import { app, BaseWindow, BrowserWindow, clipboard, ClipboardItem, globalShortcut, ipcMain, Menu, nativeImage, screen, session, shell, systemPreferences, Tray } from "electron";
+import { app, BaseWindow, BrowserWindow, clipboard, ClipboardItem, dialog, globalShortcut, ipcMain, Menu, nativeImage, nativeTheme, screen, session, shell, systemPreferences, Tray } from "electron";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { readAgentPreferences, saveAgentPreferences } from "./preferences";
 import { registerUpdater } from "./updater";
-import { agentAvailability, commandDirectories, launchAgent } from "./agent-launcher";
+import { commandDirectories, launchAgent } from "./agent-launcher";
+import { AcpClient, type AcpContentBlock } from "./acp";
 import { EngineLink, parseBackground, type BackgroundState, type ConfirmAnswer, type ConfirmRequest, type Picture } from "./engine-link";
 import { capture, mayCapture, screenAccess } from "./capture";
-import { readDesktopSettings, saveDesktopSettings, type DesktopSettings } from "./desktop-settings";
+import { appMenuTemplate, pagePermission } from "./lockdown";
+import { clampPanelBounds, readDesktopSettings, saveDesktopSettings, savePanelBounds, type DesktopSettings } from "./desktop-settings";
 import { TRAY_ICON } from "./tray-icon";
 import { windowIcon } from "./app-icon";
 import { launchAtLogin, refreshLaunchAtLogin, setLaunchAtLogin, startedAtLogin } from "./login-item";
-import { bringBack, closeTab, configureTabs, coverTabs, describeTabs, focusedPopout, mainClosed, openTab, placeTab, poppedTabs, popouts, popOut, reloadTab, showPopout, shownInMain, tabText, tabUrl } from "./tabs";
+import { bringBack, closeTab, configureTabs, coverTabs, describeTabs, focusedPopout, isCovered, mainClosed, openTab, placeTab, poppedTabs, popouts, popOut, reloadTab, showPopout, shownInMain, tabText } from "./tabs";
 
 const EXE = process.platform === "win32" ? "openagora.exe" : "openagora";
 const LOCAL_URL = /^http:\/\/(127\.0\.0\.1|localhost):\d+(\/|$)/;
@@ -42,6 +44,68 @@ interface EngineResult {
   ok: boolean;
   stdout: string;
   stderr: string;
+  status?: number;
+}
+
+type CatalogEntry = { installed?: boolean; destination?: { deliver?: string; url?: string | null } | null };
+let cachedCatalog: CatalogEntry[] | null = null;
+let cachedCatalogAt = 0;
+const CATALOG_FALLBACK_TTL_MS = 15_000;
+const inFlightRequests = new Map<string, Promise<unknown>>();
+
+function coalesce<T>(key: string, work: () => Promise<T>): Promise<T> {
+  const existing = inFlightRequests.get(key) as Promise<T> | undefined;
+  if (existing) return existing;
+  const next = work().finally(() => {
+    if (inFlightRequests.get(key) === next) inFlightRequests.delete(key);
+  });
+  inFlightRequests.set(key, next);
+  return next;
+}
+
+function sendToMain(channel: string, ...args: unknown[]): void {
+  if (mainWin && !mainWin.isDestroyed()) mainWin.webContents.send(channel, ...args);
+}
+
+function sendToWindows(channel: string, ...args: unknown[]): void {
+  for (const window of [mainWin, panelWin]) {
+    if (window && !window.isDestroyed()) window.webContents.send(channel, ...args);
+  }
+}
+
+function invalidateCatalog(): void {
+  cachedCatalog = null;
+  cachedCatalogAt = 0;
+}
+
+async function daemonSupports(method: string): Promise<boolean> {
+  if (!link?.connected) return false;
+  await link.waitCapabilities(150);
+  return link.supports(method);
+}
+
+async function fetchCatalog(): Promise<CatalogEntry[]> {
+  return coalesce("catalog", async () => {
+    const items = (await daemonSupports("catalog/list"))
+      ? await link!.request<CatalogEntry[]>("catalog/list", {})
+      : await (async () => {
+          const r = await runEngine(["catalog", "--json"]);
+          if (!r.ok) throw new Error(r.stderr || "could not read the catalog");
+          return JSON.parse(r.stdout) as CatalogEntry[];
+        })();
+    cachedCatalog = items;
+    cachedCatalogAt = Date.now();
+    return items;
+  });
+}
+
+async function fetchSundayStatus(): Promise<unknown> {
+  return coalesce("sunday-status", async () => {
+    if (await daemonSupports("sunday/status")) return link!.request("sunday/status", {});
+    const r = await runEngine(["sunday", "status", "--json"]);
+    if (!r.ok) throw new Error(r.stderr || "could not read Sunday's status");
+    return JSON.parse(r.stdout);
+  });
 }
 
 /** OPENAGORA_CATALOG points the app at a local catalog folder (development). */
@@ -69,6 +133,8 @@ function runEngine(args: string[], onLine?: (line: string) => void): Promise<Eng
 }
 
 const VALID_ID = /^[a-z][a-z0-9-]*$/;
+/** The page's own background, so a new window never flashes the wrong colour. */
+const windowBackground = () => (nativeTheme.shouldUseDarkColors ? "#111113" : "#ffffff");
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 let mainWin: BrowserWindow | null = null;
@@ -106,17 +172,27 @@ function showMain(): void {
  *  panel while it's open): the user's choice there is the permission. */
 async function askInWindow(request: ConfirmRequest): Promise<ConfirmAnswer> {
   const window = panelWin && !panelWin.isDestroyed() && panelWin.isVisible() ? panelWin : await mainWindow();
+  if (window.isDestroyed()) return { allowed: false };
   if (window.isMinimized()) window.restore();
   window.show();
   window.focus();
   return new Promise((resolve) => {
+    let settled = false;
+    const isPanel = window === panelWin;
+    const onDismiss = () => finish({ allowed: false });
     const timer = setTimeout(() => finish({ allowed: false }), CONFIRM_TIMEOUT_MS);
     const finish = (answer: ConfirmAnswer) => {
+      if (settled) return;
+      settled = true;
       clearTimeout(timer);
+      window.removeListener("closed", onDismiss);
+      if (isPanel) window.removeListener("hide", onDismiss);
       pendingConfirms.delete(request.id);
       if (!window.isDestroyed()) window.webContents.send("confirm-done", request.id);
       resolve(answer);
     };
+    window.on("closed", onDismiss);
+    if (isPanel) window.on("hide", onDismiss);
     pendingConfirms.set(request.id, { window, request, finish });
     window.webContents.send("confirm-ask", request);
   });
@@ -157,16 +233,51 @@ interface ShortcutState {
 
 let shortcutState: ShortcutState | null = null;
 let lastPicture: string | null = null;
+let panelSaveTimer: NodeJS.Timeout | null = null;
+let ignorePanelBoundsUntil = 0;
+const acp = new AcpClient({ appVersion: app.getVersion() });
+
+function broadcastToWindows(channel: string, ...args: unknown[]): void {
+  for (const window of [mainWin, panelWin]) {
+    if (window && !window.isDestroyed()) window.webContents.send(channel, ...args);
+  }
+}
+
+acp.on("status", (st) => broadcastToWindows("acp-status", st));
+acp.on("update", (u) => broadcastToWindows("acp-update", u));
+acp.on("permission", (p) => broadcastToWindows("acp-permission", p));
+acp.on("permission-done", (id) => broadcastToWindows("acp-permission-done", id));
+
+function sundayGlobalWorkspace(): string {
+  const dir = path.join(app.getPath("userData"), "all-projects-workspace");
+  fs.mkdirSync(dir, { recursive: true });
+  return dir;
+}
 
 function sendPanel(state: ShortcutState): void {
   shortcutState = state;
   if (panelWin && !panelWin.isDestroyed()) panelWin.webContents.send("panel-state", state);
 }
 
+function persistPanelBounds(window: BrowserWindow): void {
+  if (quitting || window.isDestroyed() || !window.isVisible() || Date.now() < ignorePanelBoundsUntil) return;
+  if (panelSaveTimer) clearTimeout(panelSaveTimer);
+  panelSaveTimer = setTimeout(() => {
+    panelSaveTimer = null;
+    if (quitting || window.isDestroyed() || !window.isVisible() || Date.now() < ignorePanelBoundsUntil) return;
+    const raw = window.getBounds();
+    const area = screen.getDisplayMatching(raw).workArea;
+    const clamped = clampPanelBounds(raw, area);
+    settings = savePanelBounds(app.getPath("userData"), clamped);
+  }, 200);
+}
+
 function createPanel(): BrowserWindow {
+  const saved = settings?.panelBounds;
   const window = new BrowserWindow({
-    width: 440,
-    height: 680,
+    width: saved?.width ?? 440,
+    height: saved?.height ?? 680,
+    ...(saved ? { x: saved.x, y: saved.y } : {}),
     minWidth: 360,
     minHeight: 420,
     show: false,
@@ -177,7 +288,7 @@ function createPanel(): BrowserWindow {
     minimizable: false,
     maximizable: false,
     fullscreenable: false,
-    backgroundColor: "#0f1115",
+    backgroundColor: windowBackground(),
     webPreferences: {
       preload: path.join(__dirname, "preload.js"),
       contextIsolation: true,
@@ -196,6 +307,8 @@ function createPanel(): BrowserWindow {
     event.preventDefault();
     window.hide();
   });
+  window.on("move", () => persistPanelBounds(window));
+  window.on("resize", () => persistPanelBounds(window));
   window.on("closed", () => { if (panelWin === window) panelWin = null; });
   window.on("show", reportWindows);
   window.on("hide", reportWindows);
@@ -208,11 +321,18 @@ function createPanel(): BrowserWindow {
 function showPanel(state: ShortcutState): void {
   if (!panelWin || panelWin.isDestroyed()) panelWin = createPanel();
   const window = panelWin;
-  // Top right of the screen the pointer is on.
-  const area = screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).workArea;
-  const [width, height] = window.getSize();
-  const fitted = Math.min(height, area.height - 48);
-  window.setBounds({ x: area.x + area.width - width - 24, y: area.y + 24, width, height: fitted });
+  ignorePanelBoundsUntil = Date.now() + 250;
+  const saved = settings?.panelBounds;
+  if (saved) {
+    const area = screen.getDisplayMatching(saved).workArea;
+    window.setBounds(clampPanelBounds(saved, area));
+  } else {
+    // Top right of the screen the pointer is on.
+    const area = screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).workArea;
+    const [width, height] = window.getSize();
+    const fitted = Math.min(height, area.height - 48);
+    window.setBounds({ x: area.x + area.width - width - 24, y: area.y + 24, width, height: fitted });
+  }
   sendPanel(state);
   window.show();
   window.focus();
@@ -261,6 +381,7 @@ async function capturePressed(params: { allow?: "once" | "always"; key?: string;
     state = { ...before, phase: "error", error: message(e) };
   }
   sendPanel(state);
+  if (state.item) broadcastToWindows("desk-changed");
   return state;
 }
 
@@ -293,7 +414,7 @@ async function openApproval(app: string, url: string): Promise<void> {
     title: "Approve OpenAgora",
     icon: windowIcon(),
     autoHideMenuBar: true,
-    backgroundColor: "#0f1115",
+    backgroundColor: windowBackground(),
     webPreferences: { partition: `persist:app-${app}`, sandbox: true, contextIsolation: true, nodeIntegration: false },
   });
   approvals.set(app, window);
@@ -316,12 +437,17 @@ async function openApproval(app: string, url: string): Promise<void> {
  *  that an installed app's listing names for taking files. */
 async function openOwnScheme(url: string): Promise<void> {
   const scheme = url.slice(0, url.indexOf(":") + 1).toLowerCase();
-  const r = await runEngine(["catalog", "--json"]);
-  if (!r.ok) throw new Error(r.stderr || "could not read the catalog");
-  const apps = JSON.parse(r.stdout) as { installed?: boolean; destination?: { deliver?: string; url?: string | null } | null }[];
-  const declared = apps.some((a) => a.installed && a.destination?.deliver === "url-scheme"
-    && typeof a.destination.url === "string" && a.destination.url.toLowerCase().startsWith(scheme));
-  if (!declared) throw new Error("no installed app takes files by that URL scheme");
+  const matchesScheme = (apps: CatalogEntry[]) => apps.some((a) =>
+    a.installed && a.destination?.deliver === "url-scheme"
+    && typeof a.destination.url === "string" && a.destination.url.toLowerCase().startsWith(scheme),
+  );
+  const fresh = cachedCatalog && (link?.hasCapabilities || (Date.now() - cachedCatalogAt) < CATALOG_FALLBACK_TTL_MS);
+  let apps = fresh ? cachedCatalog! : await fetchCatalog();
+  if (!matchesScheme(apps) && fresh && !link?.hasCapabilities) {
+    // Without daemon push notifications, refresh once if an external install might have happened.
+    apps = await fetchCatalog();
+  }
+  if (!matchesScheme(apps)) throw new Error("no installed app takes files by that URL scheme");
   await shell.openExternal(url);
 }
 
@@ -335,7 +461,7 @@ function registerShortcut(accelerator: string): void {
   } catch {
     registered = false;
   }
-  shortcutError = registered ? null : `${accelerator.replace("CommandOrControl", process.platform === "darwin" ? "Command" : "Ctrl")} is taken by another app or by the system. Choose another shortcut in Settings.`;
+  shortcutError = registered ? null : `${accelerator.replace("CommandOrControl", process.platform === "darwin" ? "Command" : "Ctrl")} is in use by another app.`;
 }
 
 /** A dot in the icon's corner: background mode is capturing. Drawn into the
@@ -391,16 +517,32 @@ function setBackground(state: BackgroundState): void {
 
 /** Asks the engine how background mode stands, after a change made here. */
 async function refreshBackground(): Promise<Record<string, unknown> | null> {
-  const r = await runEngine(["background", "status", "--json"]);
-  if (!r.ok) return null;
-  const status = JSON.parse(r.stdout) as Record<string, unknown>;
-  setBackground(parseBackground(status));
-  return status;
+  return coalesce("background-status", async () => {
+    try {
+      const status = (await daemonSupports("background/status"))
+        ? await link!.request<Record<string, unknown>>("background/status", {})
+        : await (async () => {
+            const r = await runEngine(["background", "status", "--json"]);
+            if (!r.ok) throw new Error(r.stderr);
+            return JSON.parse(r.stdout) as Record<string, unknown>;
+          })();
+      setBackground(parseBackground(status));
+      return status;
+    } catch {
+      return null;
+    }
+  });
 }
 
 /** Runs a background-mode command, then shows the new state. */
-async function backgroundCommand(args: string[]): Promise<EngineResult> {
-  const result = await runEngine(["background", ...args]);
+async function backgroundCommand(
+  method: string,
+  params: Record<string, unknown>,
+  cliArgs: string[],
+): Promise<EngineResult> {
+  const result = (await daemonSupports(method))
+    ? await link!.request<EngineResult>(method, params)
+    : await runEngine(["background", ...cliArgs]);
   await refreshBackground();
   return result;
 }
@@ -420,15 +562,15 @@ function updateTray(): void {
       tray.setImage(trayIcon(capturing));
     }
     const words = backgroundWords();
-    trayTooltip = `OpenAgora · Sunday, powered by Hermes Agent from Nous Research${words ? ` · ${words}` : ""}`;
+    trayTooltip = words ? `OpenAgora · ${words}` : "OpenAgora";
     tray.setToolTip(trayTooltip);
     const backgroundItems: Electron.MenuItemConstructorOptions[] = !background.on ? [] : [
       { type: "separator" },
       { label: words ?? "", enabled: false },
       background.paused
-        ? { label: "Resume background capture", click: () => void backgroundCommand(["resume"]) }
-        : { label: "Pause background capture for an hour", click: () => void backgroundCommand(["pause", "--minutes", "60"]) },
-      { label: "Turn off background capture", click: () => void backgroundCommand(["off"]) },
+        ? { label: "Resume", click: () => void backgroundCommand("background/resume", {}, ["resume"]) }
+        : { label: "Pause for an hour", click: () => void backgroundCommand("background/pause", { minutes: 60 }, ["pause", "--minutes", "60"]) },
+      { label: "Turn off background mode", click: () => void backgroundCommand("background/turn", { on: false }, ["off"]) },
     ];
     tray.setContextMenu(Menu.buildFromTemplate([
       { label: "Open Sunday", accelerator: settings.shortcut, registerAccelerator: false, click: () => void onShortcut() },
@@ -477,11 +619,27 @@ function startEngineLink(): EngineLink {
     },
     openUrl: openOwnScheme,
     backgroundState: setBackground,
+    capabilities: () => {
+      sendToWindows("daemon-capabilities", true);
+    },
+    catalogChanged: () => {
+      invalidateCatalog();
+      sendToMain("catalog-changed");
+    },
+    sundayChanged: () => {
+      sendToWindows("sunday-changed");
+    },
+    backgroundChanged: () => {
+      sendToMain("background-changed");
+    },
+    appProgress: (event) => {
+      sendToMain("progress", event);
+    },
     hello: windowReport,
     connected: (connected) => {
-      for (const window of [mainWin, panelWin]) {
-        if (window && !window.isDestroyed()) window.webContents.send("engine-connected", connected);
-      }
+      invalidateCatalog();
+      sendToWindows("engine-connected", connected);
+      if (!connected) sendToWindows("daemon-capabilities", false);
       // Without the engine nothing is captured; it says so again when it's back.
       if (!connected && background.on) setBackground({ ...background, on: false, paused: false, pausedUntil: null });
     },
@@ -497,7 +655,9 @@ const TEXT_TYPES: Record<string, string> = { ".txt": "text/plain", ".md": "text/
 
 async function addToDesk(params: Record<string, unknown>): Promise<unknown> {
   if (!link?.connected) throw new Error("OpenAgora's engine isn't running");
-  return link.request("desk/add", params, 30_000);
+  const added = await link.request("desk/add", params, 30_000);
+  broadcastToWindows("desk-changed");
+  return added;
 }
 
 /** Whether a message comes from OpenAgora's own pages: the main window or
@@ -517,8 +677,78 @@ function handle(channel: string, listener: (event: Electron.IpcMainInvokeEvent, 
 
 /** Plain text for the engine's command line: one line, not an option. */
 function argument(value: unknown, what: string): string {
-  if (typeof value !== "string" || !value.trim() || value.length > 200 || /[\r\n\0]/.test(value)) throw new Error(`invalid ${what}`);
-  return value.trim();
+  if (typeof value !== "string") throw new Error(`invalid ${what}`);
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 200 || /[\r\n\0]/.test(trimmed) || trimmed.startsWith("-")) {
+    throw new Error(`invalid ${what}`);
+  }
+  return trimmed;
+}
+
+function safeRealpath(p: string): string {
+  const resolved = path.resolve(p);
+  try {
+    return fs.realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
+const MAX_PROMPT_BLOCKS = 20;
+const MAX_PROMPT_TEXT_CHARS = 200_000;
+const MAX_PROMPT_IMAGE_B64 = 14 * 1024 * 1024;
+const ALLOWED_PROMPT_MIMES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
+const ALLOWED_RESOURCE_SCHEMES = new Set(["https:", "http:", "openagora:"]);
+
+function validateAcpPrompt(prompt: unknown): AcpContentBlock[] {
+  if (!Array.isArray(prompt) || prompt.length === 0 || prompt.length > MAX_PROMPT_BLOCKS) {
+    throw new Error("invalid prompt");
+  }
+  let totalText = 0;
+  const validated: AcpContentBlock[] = [];
+  for (const raw of prompt) {
+    if (!raw || typeof raw !== "object") throw new Error("invalid prompt block");
+    const block = raw as Record<string, unknown>;
+    if (block.type === "text") {
+      if (typeof block.text !== "string") throw new Error("invalid text block");
+      totalText += block.text.length;
+      if (totalText > MAX_PROMPT_TEXT_CHARS) throw new Error("prompt text exceeds maximum size");
+      validated.push({ type: "text", text: block.text });
+    } else if (block.type === "image") {
+      if (
+        typeof block.mimeType !== "string"
+        || !ALLOWED_PROMPT_MIMES.has(block.mimeType)
+        || typeof block.data !== "string"
+        || block.data.length === 0
+        || block.data.length > MAX_PROMPT_IMAGE_B64
+        || !/^[A-Za-z0-9+/]+={0,2}$/.test(block.data)
+      ) {
+        throw new Error("invalid image block");
+      }
+      validated.push({ type: "image", mimeType: block.mimeType, data: block.data });
+    } else if (block.type === "resource_link") {
+      if (typeof block.uri !== "string" || block.uri.length === 0 || block.uri.length > 2048) {
+        throw new Error("invalid resource link");
+      }
+      let parsed: URL;
+      try {
+        parsed = new URL(block.uri);
+      } catch {
+        throw new Error("invalid resource link URL");
+      }
+      if (!ALLOWED_RESOURCE_SCHEMES.has(parsed.protocol)) {
+        throw new Error("unsupported resource link scheme");
+      }
+      validated.push({
+        type: "resource_link",
+        uri: parsed.toString(),
+        ...(typeof block.name === "string" && block.name.trim() ? { name: block.name.trim().slice(0, 200) } : {}),
+      });
+    } else {
+      throw new Error("unsupported prompt block type");
+    }
+  }
+  return validated;
 }
 
 function registerIpc(): void {
@@ -526,40 +756,42 @@ function registerIpc(): void {
     if (typeof id !== "string" || !VALID_ID.test(id)) throw new Error("invalid app id");
     return id;
   };
-  handle("catalog", async () => {
-    const r = await runEngine(["catalog", "--json"]);
-    if (!r.ok) throw new Error(r.stderr || "could not read the catalog");
-    return JSON.parse(r.stdout);
-  });
+  handle("catalog", () => fetchCatalog());
   handle("agent-preferences", () => readAgentPreferences(app.getPath("userData")));
   handle("save-agent-preferences", (_e, value: unknown) => saveAgentPreferences(app.getPath("userData"), value));
-  handle("agent-availability", (_e, id: unknown) => agentAvailability(id));
   handle("launch-agent", (_e, id: unknown, action: unknown) => launchAgent(id, action, app.getPath("userData")));
-  handle("install", (event, id: unknown) => {
+  handle("install", async (event, id: unknown) => {
     const appId = checkId(id);
+    invalidateCatalog();
+    if (await daemonSupports("app/install")) return link!.request("app/install", { id: appId }, 600_000);
     return runEngine(["install", appId, "--yes"], (line) =>
       !event.sender.isDestroyed() && event.sender.send("progress", { id: appId, line }),
     );
   });
   for (const action of ["uninstall", "start", "stop", "open"] as const) {
-    handle(action, (_e, id: unknown) => {
-      const args = [action, checkId(id)];
+    handle(action, async (_e, id: unknown) => {
+      const appId = checkId(id);
+      if (appId === "hermes" && (action === "stop" || action === "uninstall")) {
+        acp.stop();
+      }
+      invalidateCatalog();
+      const method = `app/${action}`;
+      if (await daemonSupports(method)) return link!.request(method, { id: appId }, 120_000);
+      const args = [action, appId];
       if (action === "uninstall") args.push("--yes");
       return runEngine(args);
     });
   }
   // An app's own update command; the window asks first.
-  handle("update-app", (event, id: unknown) => {
+  handle("update-app", async (event, id: unknown) => {
     const appId = checkId(id);
+    invalidateCatalog();
+    if (await daemonSupports("app/update")) return link!.request("app/update", { id: appId }, 600_000);
     return runEngine(["update", appId, "--yes"], (line) =>
       !event.sender.isDestroyed() && event.sender.send("progress", { id: appId, line }),
     );
   });
-  handle("sunday-status", async () => {
-    const r = await runEngine(["sunday", "status", "--json"]);
-    if (!r.ok) throw new Error(r.stderr || "could not read Sunday's status");
-    return JSON.parse(r.stdout);
-  });
+  handle("sunday-status", () => fetchSundayStatus());
   handle("confirm-answer", (event, id: unknown, allowed: unknown, choice: unknown) => {
     if (typeof id !== "string") return;
     const pending = pendingConfirms.get(id);
@@ -572,9 +804,16 @@ function registerIpc(): void {
     else pending.finish({ allowed: false });
   });
   // The window's own consent card is the confirmation for these.
-  handle("sunday-connect", () => runEngine(["sunday", "connect", "--yes"]));
-  handle("sunday-disconnect", () => runEngine(["sunday", "disconnect", "--yes"]));
-  handle("sunday-setup", (_e, choice: unknown) => {
+  handle("sunday-connect", async () => {
+    if (await daemonSupports("sunday/connect")) return link!.request("sunday/connect", {});
+    return runEngine(["sunday", "connect", "--yes"]);
+  });
+  handle("sunday-disconnect", async () => {
+    acp.stop();
+    if (await daemonSupports("sunday/disconnect")) return link!.request("sunday/disconnect", {});
+    return runEngine(["sunday", "disconnect", "--yes"]);
+  });
+  handle("sunday-setup", async (_e, choice: unknown) => {
     // Only these fixed choices cross into the engine.
     const flags: Record<string, string[]> = {
       default: [],
@@ -584,9 +823,20 @@ function registerIpc(): void {
       existing: ["--use-existing"],
     };
     if (typeof choice !== "string" || !Object.hasOwn(flags, choice)) throw new Error("invalid setup choice");
+    acp.stop();
+    if (await daemonSupports("sunday/setup")) return link!.request("sunday/setup", { choice }, 120_000);
     return runEngine(["sunday", "setup", ...flags[choice]]);
   });
-  handle("logs", (_e, id: unknown) => runEngine(["logs", checkId(id), "-n", "200"]));
+  handle("logs", async (_e, id: unknown) => {
+    const appId = checkId(id);
+    if (await daemonSupports("app/logs")) return link!.request("app/logs", { id: appId, lines: 200 });
+    return runEngine(["logs", appId, "-n", "200"]);
+  });
+  handle("daemon-push", async () => daemonSupports("catalog/list"));
+  handle("settings-snapshot", async () => {
+    if (!(await daemonSupports("settings/snapshot"))) return null;
+    return link!.request("settings/snapshot", {});
+  });
   handle("open-external", (_e, url: unknown) => {
     // Websites, and the user's own apps on this machine ("Open in browser").
     if (typeof url === "string" && (url.startsWith("https://") || LOCAL_URL.test(url))) {
@@ -611,7 +861,6 @@ function registerIpc(): void {
   mainOnly("tab-show-window", (id) => showPopout(checkId(id)));
   mainOnly("tab-reload", (id) => reloadTab(checkId(id)));
   mainOnly("tab-close", (id) => closeTab(checkId(id)));
-  mainOnly("tab-url", (id) => tabUrl(checkId(id)));
   mainOnly("tabs-popped", () => poppedTabs());
   ipcMain.on("tab-place", (event, id: unknown, bounds: unknown) => {
     if (!fromMain(event) || typeof id !== "string" || !VALID_ID.test(id)) return;
@@ -676,15 +925,208 @@ function registerIpc(): void {
     if (!r.ok) throw new Error(r.stderr || `could not read ${what}`);
     return JSON.parse(r.stdout);
   };
+  const ipcOrEngineJson = async (
+    method: string,
+    params: Record<string, unknown>,
+    cliArgs: string[],
+    what: string,
+  ) => {
+    if (link?.connected) {
+      try {
+        return await link.request(method, params, 30_000);
+      } catch { /* fall back cleanly to CLI if daemon disconnected mid-call */ }
+    }
+    return engineJson(cliArgs, what);
+  };
+
+  // Live Desk Tray & Projects registry (daemon-first IPC with CLI fallback).
+  handle("desk-list", async () => {
+    if (link?.connected) {
+      try {
+        return await link.request("desk/list", {}, 15_000);
+      } catch { /* fallback below */ }
+    }
+    const raw = await engineJson(["desk", "list", "--json"], "desk");
+    return Array.isArray(raw) ? { items: raw } : raw;
+  });
+  handle("desk-remove", async (_e, id: unknown) => {
+    const itemId = argument(id, "desk item id");
+    const res = link?.connected
+      ? await link.request("desk/remove", { id: itemId }, 15_000)
+      : await (async () => {
+          const r = await runEngine(["desk", "remove", "--", itemId]);
+          if (!r.ok) throw new Error(r.stderr || "could not remove desk item");
+          return { removed: true };
+        })();
+    broadcastToWindows("desk-changed");
+    return res;
+  });
+
+  const resolveAllowedAcpCwd = async (rawCwd?: unknown): Promise<string> => {
+    const globalDir = sundayGlobalWorkspace();
+    if (rawCwd === undefined || rawCwd === null) return globalDir;
+    if (typeof rawCwd !== "string") throw new Error("invalid project cwd");
+    const trimmed = rawCwd.trim();
+    if (!trimmed) return globalDir;
+    if (/[\r\n\0]/.test(trimmed) || !path.isAbsolute(trimmed)) {
+      throw new Error("project cwd must be an absolute path");
+    }
+    const target = safeRealpath(trimmed);
+    if (target === safeRealpath(globalDir)) return globalDir;
+    const listed = (await ipcOrEngineJson(
+      "projects/list",
+      {},
+      ["projects", "list", "--json"],
+      "projects",
+    )) as { projects?: Array<{ root?: unknown; worktrees?: unknown[] }> };
+    const allowed = new Map<string, string>();
+    for (const p of listed?.projects ?? []) {
+      if (typeof p?.root === "string" && p.root.trim()) {
+        allowed.set(safeRealpath(p.root), p.root);
+      }
+      if (Array.isArray(p?.worktrees)) {
+        for (const wt of p.worktrees) {
+          if (typeof wt === "string" && wt.trim()) {
+            allowed.set(safeRealpath(wt), wt);
+          }
+        }
+      }
+    }
+    const matched = allowed.get(target);
+    if (!matched) {
+      throw new Error("workspace folder must be an added or discovered project");
+    }
+    return matched;
+  };
+
+  handle("projects-list", () =>
+    ipcOrEngineJson("projects/list", {}, ["projects", "list", "--json"], "projects"),
+  );
+  handle("projects-add", async (event, inputPath?: unknown, name?: unknown) => {
+    let targetPath = typeof inputPath === "string" ? inputPath.trim() : "";
+    if (!targetPath) {
+      const owner = BrowserWindow.fromWebContents(event.sender) ?? mainWin ?? undefined;
+      const picked = owner
+        ? await dialog.showOpenDialog(owner, { title: "Add Project Folder", properties: ["openDirectory"] })
+        : await dialog.showOpenDialog({ title: "Add Project Folder", properties: ["openDirectory"] });
+      if (picked.canceled || picked.filePaths.length === 0) {
+        return { canceled: true };
+      }
+      targetPath = picked.filePaths[0];
+    }
+    if (!path.isAbsolute(targetPath) || /[\r\n\0]/.test(targetPath) || targetPath.startsWith("-")) {
+      throw new Error("project path must be an absolute directory");
+    }
+    const cleanName = typeof name === "string" && name.trim() ? argument(name, "project name").slice(0, 120) : undefined;
+    const cli = ["projects", "add", "--json", ...(cleanName ? [`--name=${cleanName}`] : []), "--", targetPath];
+    const res = await ipcOrEngineJson(
+      "projects/add",
+      { path: targetPath, ...(cleanName ? { name: cleanName } : {}) },
+      cli,
+      "adding project",
+    ) as Record<string, unknown>;
+    broadcastToWindows("projects-changed");
+    return res;
+  });
+  handle("projects-remove", async (_e, project: unknown) => {
+    const target = argument(project, "project");
+    const res = await ipcOrEngineJson(
+      "projects/remove",
+      { project: target },
+      ["projects", "remove", "--json", "--", target],
+      "removing project",
+    );
+    broadcastToWindows("projects-changed");
+    return res;
+  });
+  handle("projects-brief", (_e, project: unknown) => {
+    const target = argument(project, "project");
+    return ipcOrEngineJson(
+      "projects/brief",
+      { project: target },
+      ["projects", "brief", "--json", "--", target],
+      "project brief",
+    );
+  });
+  handle("projects-search", (_e, query: unknown, project?: unknown, limit?: unknown) => {
+    const q = argument(query, "search query");
+    const proj = typeof project === "string" && project.trim() ? argument(project, "project") : undefined;
+    const max = typeof limit === "number" && Number.isInteger(limit) && limit >= 1 && limit <= 50 ? limit : 15;
+    const cli = ["projects", "search", "--limit", String(max), "--json", ...(proj ? [`--project=${proj}`] : []), "--", q];
+    return ipcOrEngineJson(
+      "projects/search",
+      { query: q, ...(proj ? { project: proj } : {}), limit: max },
+      cli,
+      "searching projects",
+    );
+  });
+
+  // Sunday chat via Hermes ACP (`hermes -p sunday acp`).
+  handle("acp-status", () => acp.status());
+  handle("acp-start", () => acp.ensureStarted());
+  handle("acp-list-sessions", async (_e, cwd?: unknown, cursor?: unknown) => {
+    const validatedCwd = typeof cwd === "string" && cwd.trim() ? await resolveAllowedAcpCwd(cwd) : undefined;
+    const validatedCursor = typeof cursor === "string" && cursor.trim()
+      ? (() => {
+          const c = cursor.trim();
+          if (c.length > 512 || /[\r\n\0]/.test(c)) throw new Error("invalid session cursor");
+          return c;
+        })()
+      : undefined;
+    return acp.listSessions(validatedCwd, validatedCursor);
+  });
+  handle("acp-new-session", async (_e, cwd?: unknown) => {
+    const target = await resolveAllowedAcpCwd(cwd);
+    return acp.newSession(target);
+  });
+  handle("acp-load-session", async (_e, sessionId: unknown, cwd?: unknown) => {
+    const sid = argument(sessionId, "session id");
+    const target = await resolveAllowedAcpCwd(cwd);
+    return acp.loadSession(sid, target);
+  });
+  handle("acp-prompt", (_e, sessionId: unknown, prompt: unknown) => {
+    const sid = argument(sessionId, "session id");
+    const validated = validateAcpPrompt(prompt);
+    return acp.prompt(sid, validated);
+  });
+  handle("acp-cancel", (_e, sessionId: unknown) => {
+    acp.cancel(argument(sessionId, "session id"));
+  });
+  handle("acp-set-model", (_e, sessionId: unknown, modelId: unknown) =>
+    acp.setModel(argument(sessionId, "session id"), argument(modelId, "model id")),
+  );
+  handle("acp-set-mode", (_e, sessionId: unknown, modeId: unknown) =>
+    acp.setMode(argument(sessionId, "session id"), argument(modeId, "mode id")),
+  );
+  handle("acp-answer-permission", (_e, requestId: unknown, optionId: unknown) => {
+    const cleanOption = typeof optionId === "string" && optionId.trim() && optionId.trim().length <= 200 && !/[\r\n\0]/.test(optionId)
+      ? optionId.trim()
+      : null;
+    return acp.answerPermission(
+      argument(requestId, "permission request id"),
+      cleanOption,
+    );
+  });
+  handle("acp-global-cwd", () => sundayGlobalWorkspace());
+
   handle("coding-agents", async () => {
+    if (await daemonSupports("agents/list")) return link!.request("agents/list", {});
     const [agents, connections] = await Promise.all([
       engineJson(["agents", "list", "--json"], "the coding agents"),
       engineJson(["connections", "--json"], "the connections"),
     ]);
     return { agents, connections };
   });
-  handle("agent-setup", (_e, id: unknown) => runEngine(["agents", "setup", checkId(id), "--yes"]));
-  handle("agent-remove", (_e, id: unknown) => runEngine(["agents", "remove", checkId(id), "--yes"]));
+  handle("agent-setup", async (_e, id: unknown) => {
+    const agentId = checkId(id);
+    if (await daemonSupports("agents/setup")) return link!.request("agents/setup", { id: agentId }, 60_000);
+    return runEngine(["agents", "setup", agentId, "--yes"]);
+  });
+  handle("agent-remove", async (_e, id: unknown) => {
+    const agentId = checkId(id);
+    if (await daemonSupports("agents/remove")) return link!.request("agents/remove", { id: agentId }, 60_000);
+    return runEngine(["agents", "remove", agentId, "--yes"]);
+  });
   handle("app-connect", async (_e, id: unknown) => {
     const app = checkId(id);
     if (!link?.connected) throw new Error("OpenAgora's engine isn't running");
@@ -695,22 +1137,66 @@ function registerIpc(): void {
       approvals.get(app)?.close();
     }
   });
-  handle("app-disconnect", (_e, id: unknown) => runEngine(["disconnect", checkId(id)]));
+  handle("app-disconnect", async (_e, id: unknown) => {
+    const appId = checkId(id);
+    if (await daemonSupports("connections/disconnect")) return link!.request("connections/disconnect", { app: appId });
+    return runEngine(["disconnect", appId]);
+  });
 
   // Sunday's memory: Hermes's own commands for the sunday profile, run by
   // the engine after the user agreed in the window.
   const PROVIDERS = new Set(["holographic"]);
-  handle("memory-state", () => engineJson(["sunday", "memory", "status", "--json"], "Sunday's memory"));
-  handle("memory-use", (_e, provider: unknown) => {
+  handle("memory-state", async () => {
+    if (await daemonSupports("memory/status")) return link!.request("memory/status", {});
+    return engineJson(["sunday", "memory", "status", "--json"], "Sunday's memory");
+  });
+  handle("memory-use", async (_e, provider: unknown) => {
     if (typeof provider !== "string" || !PROVIDERS.has(provider)) throw new Error("unknown memory provider");
+    if (await daemonSupports("memory/use")) return link!.request("memory/use", { provider }, 120_000);
     return runEngine(["sunday", "memory", "use", provider, "--yes"]);
   });
-  handle("memory-off", () => runEngine(["sunday", "memory", "off", "--yes"]));
-  handle("memory-digest", (_e, on: unknown) => {
+  handle("memory-off", async () => {
+    if (await daemonSupports("memory/off")) return link!.request("memory/off", {}, 60_000);
+    return runEngine(["sunday", "memory", "off", "--yes"]);
+  });
+  async function rescanSundayPlugins(): Promise<void> {
+    let status: unknown = null;
+    if (await daemonSupports("sunday/status")) {
+      status = await link!.request("sunday/status", {}, 5_000).catch(() => null);
+    } else {
+      const r = await runEngine(["sunday", "status", "--json"]);
+      if (r.ok) {
+        try { status = JSON.parse(r.stdout); } catch { /* ignore */ }
+      }
+    }
+    const s = status && typeof status === "object" ? status as Record<string, unknown> : null;
+    if (!s || s.dashboard !== "running") return;
+    const url = s.url;
+    const profile = s.profile;
+    if (typeof url !== "string" || !LOCAL_URL.test(url) || typeof profile !== "string" || !VALID_ID.test(profile)) {
+      return;
+    }
+    const endpoint = new URL("/api/dashboard/plugins/rescan", url);
+    endpoint.searchParams.set("profile", profile);
+    await fetch(endpoint, { signal: AbortSignal.timeout(2000) }).catch(() => {});
+  }
+  handle("memory-wiki", async (_e, on: unknown) => {
     if (typeof on !== "boolean") throw new Error("invalid choice");
+    const result = await runEngine(["sunday", "memory", "wiki", on ? "on" : "off", "--yes"]);
+    if (result.ok) await rescanSundayPlugins();
+    return result;
+  });
+  handle("sunday-rescan-plugins", () => rescanSundayPlugins());
+  handle("memory-digest", async (_e, on: unknown) => {
+    if (typeof on !== "boolean") throw new Error("invalid choice");
+    if (await daemonSupports("memory/digest")) return link!.request("memory/digest", { on }, 60_000);
     return runEngine(["sunday", "memory", "digest", on ? "on" : "off", "--yes"]);
   });
-  handle("sessions-revoke", (_e, agent: unknown) => runEngine(["sessions", "revoke", checkId(agent)]));
+  handle("sessions-revoke", async (_e, agent: unknown) => {
+    const agentId = checkId(agent);
+    if (await daemonSupports("sessions/revoke")) return link!.request("sessions/revoke", { agent: agentId });
+    return runEngine(["sessions", "revoke", agentId]);
+  });
 
   // Background mode: the window's own dialog is the confirmation for turning
   // it on and for clearing it.
@@ -722,18 +1208,18 @@ function registerIpc(): void {
   });
   handle("background-turn", (_e, on: unknown) => {
     if (typeof on !== "boolean") throw new Error("invalid choice");
-    return backgroundCommand(on ? ["on", "--yes"] : ["off"]);
+    return backgroundCommand("background/turn", { on }, on ? ["on", "--yes"] : ["off"]);
   });
   handle("background-pause", (_e, minutes: unknown) => {
-    if (minutes === null) return backgroundCommand(["pause"]);
+    if (minutes === null) return backgroundCommand("background/pause", { minutes: null }, ["pause"]);
     if (typeof minutes !== "number" || !Number.isInteger(minutes) || minutes < 1 || minutes > 7 * 24 * 60) throw new Error("invalid pause");
-    return backgroundCommand(["pause", "--minutes", String(minutes)]);
+    return backgroundCommand("background/pause", { minutes }, ["pause", "--minutes", String(minutes)]);
   });
-  handle("background-resume", () => backgroundCommand(["resume"]));
-  handle("background-clear", () => backgroundCommand(["clear", "--yes"]));
+  handle("background-resume", () => backgroundCommand("background/resume", {}, ["resume"]));
+  handle("background-clear", () => backgroundCommand("background/clear", {}, ["clear", "--yes"]));
   handle("background-keep", (_e, days: unknown) => {
     if (typeof days !== "number" || !Number.isInteger(days) || days < 1 || days > 30) throw new Error("keep captures for 1 to 30 days");
-    return backgroundCommand(["keep", String(days)]);
+    return backgroundCommand("background/keep", { days }, ["keep", String(days)]);
   });
 
   // What Sunday can see: OpenAgora's own settings and the engine's broker.
@@ -772,44 +1258,62 @@ function registerIpc(): void {
     return shell.openExternal("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility");
   });
   handle("audit-log", async () => {
+    if (await daemonSupports("audit/list")) return link!.request("audit/list", { limit: 1000 });
     const r = await runEngine(["audit", "-n", "1000", "--json"]);
     if (!r.ok) throw new Error(r.stderr || "could not read the audit log");
     return JSON.parse(r.stdout);
   });
   handle("broker-state", async () => {
+    if (await daemonSupports("broker/state")) return link!.request("broker/state", {});
     const [grants, never] = await Promise.all([runEngine(["grants", "list", "--json"]), runEngine(["never", "list", "--json"])]);
     if (!grants.ok || !never.ok) throw new Error(grants.stderr || never.stderr || "could not read what Sunday may see");
     return { grants: JSON.parse(grants.stdout), never: JSON.parse(never.stdout) };
   });
-  handle("broker-revoke", (_e, key: unknown, scope: unknown) => {
+  handle("broker-revoke", async (_e, key: unknown, scope: unknown) => {
     // Optionally only one client's permission, or only sending to one place.
+    const appKey = argument(key, "app");
     const s = scope && typeof scope === "object" ? scope as Record<string, unknown> : {};
+    const client = s.client !== undefined ? checkId(s.client) : undefined;
+    const destination = s.destination !== undefined ? checkId(s.destination) : undefined;
+    if (await daemonSupports("broker/revoke")) {
+      return link!.request("broker/revoke", { key: appKey, ...(client ? { client } : {}), ...(destination ? { destination } : {}) });
+    }
     const args = ["grants", "revoke"];
-    if (s.client !== undefined) args.push(`--for=${checkId(s.client)}`);
-    if (s.destination !== undefined) args.push(`--to=${checkId(s.destination)}`);
-    return runEngine([...args, "--", argument(key, "app")]);
+    if (client) args.push(`--for=${client}`);
+    if (destination) args.push(`--to=${destination}`);
+    return runEngine([...args, "--", appKey]);
   });
-  handle("never-add", (_e, rule: unknown) => {
+  handle("never-add", async (_e, rule: unknown) => {
     const r = rule && typeof rule === "object" ? rule as Record<string, unknown> : {};
     const name = argument(r.name, "name");
+    const appArg = r.app !== undefined ? argument(r.app, "app") : undefined;
+    const titleArg = r.title !== undefined ? argument(r.title, "title") : undefined;
+    if (!appArg && !titleArg) throw new Error("give an app or words in a window title");
+    if (await daemonSupports("broker/never/add")) {
+      return link!.request("broker/never/add", { name, ...(appArg ? { app: appArg } : {}), ...(titleArg ? { title: titleArg } : {}) });
+    }
     const args = ["never", "add"];
-    if (r.app !== undefined) args.push(`--app=${argument(r.app, "app")}`);
-    if (r.title !== undefined) args.push(`--title=${argument(r.title, "title")}`);
-    if (args.length === 2) throw new Error("give an app or words in a window title");
+    if (appArg) args.push(`--app=${appArg}`);
+    if (titleArg) args.push(`--title=${titleArg}`);
     return runEngine([...args, "--", name]);
   });
-  handle("never-remove", (_e, name: unknown) => runEngine(["never", "remove", "--", argument(name, "name")]));
+  handle("never-remove", async (_e, name: unknown) => {
+    const ruleName = argument(name, "name");
+    if (await daemonSupports("broker/never/remove")) return link!.request("broker/never/remove", { name: ruleName });
+    return runEngine(["never", "remove", "--", ruleName]);
+  });
 }
 
 function createWindow(): BrowserWindow {
   const window = new BrowserWindow({
+    show: false,
     width: 1240,
     height: 820,
     minWidth: 900,
     minHeight: 600,
     title: "OpenAgora",
     icon: windowIcon(),
-    backgroundColor: "#0f1115",
+    backgroundColor: windowBackground(),
     titleBarStyle: process.platform === "darwin" ? "hiddenInset" : "default",
     webPreferences: {
       preload: path.join(__dirname, "preload.js"),
@@ -834,21 +1338,26 @@ function createWindow(): BrowserWindow {
     // (on macOS, apps stay in the Dock as usual).
     if (!settings.keepRunning && process.platform !== "darwin") app.quit();
   });
-  window.once("ready-to-show", reportWindows);
+  window.once("ready-to-show", () => {
+    reportWindows();
+    if (!quitting && !window.isDestroyed() && !window.isVisible()) window.show();
+  });
   return window;
 }
 
 // No page in OpenAgora (its own, apps' tabs, Sunday's chat) gets the camera,
 // the microphone or the screen: OpenAgora captures windows only for the
 // engine, after the user allowed it, through its own hidden capture page.
-// Everything else stays as Electron has it.
+// Other permissions follow pagePermission: only what an app needs to work.
 const MEDIA_PERMISSIONS = new Set(["media", "display-capture"]);
 
 function lockDown(ses: Electron.Session): void {
   ses.setPermissionRequestHandler((contents, permission, callback, details) =>
-    callback(!MEDIA_PERMISSIONS.has(permission) || mayCapture(contents, details.requestingUrl)));
+    callback(MEDIA_PERMISSIONS.has(permission)
+      ? mayCapture(contents, details.requestingUrl)
+      : pagePermission(permission, "externalURL" in details ? details.externalURL : undefined)));
   ses.setPermissionCheckHandler((contents, permission, _origin, details) =>
-    !MEDIA_PERMISSIONS.has(permission) || mayCapture(contents, details.requestingUrl));
+    MEDIA_PERMISSIONS.has(permission) ? mayCapture(contents, details.requestingUrl) : pagePermission(permission));
 }
 app.on("session-created", lockDown);
 
@@ -867,6 +1376,28 @@ app.on("web-contents-created", (_event, contents) => {
       if (LOCAL_URL.test(url)) return;
       event.preventDefault();
       if (url.startsWith("https://")) void shell.openExternal(url);
+    });
+    contents.on("before-input-event", (event, input) => {
+      if (input.type !== "keyDown" || input.key !== "Escape" || input.isAutoRepeat) return;
+      if (input.shift || input.control || input.alt || input.meta) return;
+      const hostContents = contents.hostWebContents;
+      if (!hostContents) return;
+      const hostWindow = BrowserWindow.fromWebContents(hostContents);
+      if (!hostWindow || hostWindow.isDestroyed()) return;
+      for (const pending of pendingConfirms.values()) {
+        if (pending.window === hostWindow) {
+          event.preventDefault();
+          pending.finish({ allowed: false });
+          return;
+        }
+      }
+      if (hostWindow === panelWin) {
+        event.preventDefault();
+        hidePanel();
+      } else if (hostWindow === mainWin && isCovered()) {
+        event.preventDefault();
+        mainWin.webContents.send("dialog-escape");
+      }
     });
   }
   contents.setWindowOpenHandler(({ url }) => {
@@ -890,6 +1421,8 @@ if (!app.requestSingleInstanceLock()) {
       website: "https://github.com/sanjaykatta1/openagora",
     });
     lockDown(session.defaultSession);
+    const menu = appMenuTemplate(process.platform, app.isPackaged);
+    Menu.setApplicationMenu(menu ? Menu.buildFromTemplate(menu) : null);
     settings = readDesktopSettings(app.getPath("userData"));
     configureTabs({
       main: () => (mainWin && !mainWin.isDestroyed() ? mainWin : null),
@@ -897,7 +1430,10 @@ if (!app.requestSingleInstanceLock()) {
       changed: reportWindows,
     });
     registerIpc();
-    registerUpdater();
+    registerUpdater({
+      handle,
+      windows: () => [mainWin, panelWin].filter((w): w is BrowserWindow => !!w && !w.isDestroyed()),
+    });
     link = startEngineLink();
     registerShortcut(settings.shortcut);
     updateTray();
@@ -928,6 +1464,7 @@ app.on("window-all-closed", () => {
 app.on("before-quit", () => { quitting = true; });
 app.on("will-quit", () => {
   globalShortcut.unregisterAll();
+  acp.stop();
   link?.stop();
 });
 app.on("activate", showMain);

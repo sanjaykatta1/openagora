@@ -7,13 +7,12 @@ use std::io::{BufReader, Read, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use anyhow::{Context, Result, bail};
+use anyhow::Result;
 use interprocess::local_socket::Stream;
 use interprocess::local_socket::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::apps::Engine;
 use crate::context;
 use crate::gateway::Gateway;
 use crate::ipc::{self, read_message};
@@ -79,6 +78,16 @@ pub fn serve(paths: Paths, catalog: Option<PathBuf>) -> Result<()> {
             }
         }
     });
+    // Push catalog, Sunday and background changes to capability-aware desktops
+    // without spawning CLI subprocesses on polling timers.
+    let monitor = Arc::clone(&gateway);
+    std::thread::spawn(move || {
+        let mut snapshot = None;
+        loop {
+            crate::daemon_rpc::poll_state_changes(&monitor, &mut snapshot);
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        }
+    });
     for connection in listener.incoming() {
         match connection {
             Ok(stream) => {
@@ -98,12 +107,18 @@ pub fn serve(paths: Paths, catalog: Option<PathBuf>) -> Result<()> {
 fn handle(stream: Stream, gateway: Arc<Gateway>) -> Result<()> {
     let (recv, send) = stream.split();
     let mut reader = BufReader::new(recv);
-    let hello = read_message(&mut reader)?.context("the client sent nothing")?;
+    // A liveness probe may connect and close immediately without sending hello.
+    let Some(hello) = read_message(&mut reader)? else {
+        return Ok(());
+    };
     let role = hello["hello"]["role"].as_str().unwrap_or_default();
     let client = hello["hello"]["client"].as_str().unwrap_or("unknown");
     match role {
+        "probe" => Ok(()),
         "mcp" => {
-            let client = Arc::new(Client::new(client, Peer::new(Box::new(send))));
+            let digest = hello["hello"]["digest"].as_bool().unwrap_or(false);
+            let client =
+                Arc::new(Client::new(client, Peer::new(Box::new(send))).with_digest(digest));
             gateway.register(&client);
             mcp::serve(reader, client, gateway)
         }
@@ -120,7 +135,11 @@ fn handle(stream: Stream, gateway: Arc<Gateway>) -> Result<()> {
             let Some(message) = read_message(&mut reader)? else {
                 return Ok(());
             };
-            if let Incoming::Request { id, params, .. } = peer.classify(message) {
+            if let Incoming::Request { id, method, params } = peer.classify(message) {
+                if method != "context/turn" {
+                    peer.respond_error(&id, METHOD_NOT_FOUND, &format!("unknown method {method}"))?;
+                    return Ok(());
+                }
                 // The hook remembers what Sunday was told once its answer
                 // reached Hermes in time, not here.
                 match hook_context(&gateway, client, &params["payload"]) {
@@ -133,7 +152,7 @@ fn handle(stream: Stream, gateway: Arc<Gateway>) -> Result<()> {
             }
             Ok(())
         }
-        other => bail!("unknown client role {other:?}"),
+        other => anyhow::bail!("unknown client role {other:?}"),
     }
 }
 
@@ -144,7 +163,7 @@ fn hook_context(
     client: &str,
     payload: &serde_json::Value,
 ) -> Result<context::Turn> {
-    let engine = Engine::new()?;
+    let engine = gateway.engine()?;
     let catalog = gateway.catalog()?;
     let live = if context::is_local(payload) {
         gateway.live_context()
@@ -196,7 +215,8 @@ fn desktop_loop(
 /// daemon if needed. Nothing else is ever written to stdout.
 pub fn bridge(paths: &Paths, catalog: Option<&std::path::Path>, client: &str) -> Result<()> {
     let mut stream = ipc::connect_or_start(paths, catalog)?;
-    ipc::hello(&mut stream, "mcp", client)?;
+    let digest = std::env::var_os("OPENAGORA_DIGEST").is_some_and(|v| !v.is_empty());
+    ipc::hello_with(&mut stream, "mcp", client, digest)?;
     let (mut recv, mut send) = stream.split();
     std::thread::spawn(move || {
         let mut stdout = std::io::stdout();

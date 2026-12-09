@@ -5,6 +5,8 @@ const { test } = require('node:test');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const vm = require('node:vm');
+const { grabFrameScript } = require('../dist/electron/capture');
 const { DEFAULT_DESKTOP_SETTINGS, readDesktopSettings, saveDesktopSettings, validShortcut } = require('../dist/electron/desktop-settings');
 const { parseTarget } = require('../dist/electron/engine-link');
 
@@ -63,4 +65,68 @@ test('opening at login on Linux is an autostart entry of OpenAgora\'s own, start
   assert.match(entry, /\nExec="\/opt\/OpenAgora\/openagora" --hidden\n/);
   assert.equal(startedAtLogin(['/opt/OpenAgora/openagora', '--hidden']), true);
   assert.equal(startedAtLogin(['/opt/OpenAgora/openagora']), false);
+});
+
+test('grabFrameScript reads ImageBitmap width/height and clamps maxEdge safely', async () => {
+  const clamped = grabFrameScript(99_999);
+  assert.doesNotMatch(clamped, /99999/);
+  assert.match(clamped, /4096/);
+  assert.match(grabFrameScript(10), /> 64/);
+  assert.match(grabFrameScript(Number.NaN), /> 1920/);
+
+  let closed = false;
+  let stopped = false;
+  let drawn = null;
+  const fakeBytes = new Uint8Array([1, 2, 3, 4]);
+  const script = grabFrameScript(1000);
+  const sandbox = {
+    Math,
+    Number,
+    Uint8Array,
+    Error,
+    String,
+    setTimeout,
+    navigator: {
+      mediaDevices: {
+        getDisplayMedia: async () => ({
+          getVideoTracks: () => [{ id: 't1', stop: () => { stopped = true; } }],
+          getTracks: () => [{ stop: () => { stopped = true; } }],
+        }),
+      },
+    },
+    ImageCapture: class {
+      async grabFrame() {
+        // ImageBitmap provides width/height without VideoFrame displayWidth/codedWidth.
+        return { width: 2000, height: 1000, close: () => { closed = true; } };
+      }
+    },
+    OffscreenCanvas: class {
+      constructor(w, h) {
+        this.w = w;
+        this.h = h;
+      }
+      getContext() {
+        if (this.w === 16 && this.h === 16) {
+          return {
+            drawImage: () => {},
+            getImageData: () => ({ data: new Uint8ClampedArray([255, 0, 0, 255]) }),
+          };
+        }
+        return {
+          drawImage: (_img, _x, _y, w, h) => { drawn = { w, h }; },
+        };
+      }
+      async convertToBlob() {
+        return { size: fakeBytes.length, arrayBuffer: async () => fakeBytes.buffer };
+      }
+    },
+  };
+
+  const result = await vm.runInNewContext(script, sandbox);
+  assert.equal(result.type, 'image/png');
+  assert.equal(result.width, 1000);
+  assert.equal(result.height, 500);
+  assert.deepEqual(drawn, { w: 1000, h: 500 });
+  assert.equal(closed, true);
+  assert.equal(stopped, true);
 });

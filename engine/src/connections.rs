@@ -66,15 +66,22 @@ pub fn get(paths: &Paths, app: &str) -> Result<Option<Connection>> {
 }
 
 pub fn save(paths: &Paths, connection: &Connection) -> Result<()> {
-    state::write_private(&file(paths, &connection.app), connection)
+    let path = file(paths, &connection.app);
+    let _guard = state::lock(&path.with_extension("toml.lock"))?;
+    state::write_private(&path, connection)
 }
 
 /// The app refused the grant: forget the token, and ask the user again.
 pub fn sign_out(paths: &Paths, app: &str) -> Result<()> {
-    if let Some(mut connection) = get(paths, app)? {
+    if !crate::manifest::valid_id(app) {
+        return Ok(());
+    }
+    let path = file(paths, app);
+    let _guard = state::lock(&path.with_extension("toml.lock"))?;
+    if let Some(mut connection) = state::read::<Connection>(&path)? {
         connection.access_token.clear();
         connection.signed_out = true;
-        save(paths, &connection)?;
+        state::write_private(&path, &connection)?;
     }
     Ok(())
 }
@@ -98,4 +105,21 @@ pub fn list(paths: &Paths) -> Result<Vec<Connection>> {
         .collect();
     all.sort_by(|a, b| a.app.cmp(&b.app));
     Ok(all)
+}
+
+pub fn list_json(paths: &Paths) -> Result<Vec<serde_json::Value>> {
+    Ok(list(paths)?
+        .iter()
+        .map(|c| {
+            serde_json::json!({
+                "app": c.app,
+                "connected_at": c.connected_at,
+                "expires_at": c.expires_at,
+                "usable": c.usable(),
+                "can_act": c.can_act(),
+                "scope": c.scope,
+                "port": c.port,
+            })
+        })
+        .collect())
 }

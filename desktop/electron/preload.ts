@@ -5,7 +5,6 @@ import type { AgentPreferences } from "./agents";
 
 contextBridge.exposeInMainWorld("openagora", {
   platform: process.platform,
-  agentAvailability: (id: string) => ipcRenderer.invoke("agent-availability", id),
   launchAgent: (id: string, action: string) => ipcRenderer.invoke("launch-agent", id, action),
   agentPreferences: () => ipcRenderer.invoke("agent-preferences"),
   saveAgentPreferences: (value: AgentPreferences) => ipcRenderer.invoke("save-agent-preferences", value),
@@ -18,6 +17,7 @@ contextBridge.exposeInMainWorld("openagora", {
   updateApp: (id: string) => ipcRenderer.invoke("update-app", id),
   sundayStatus: () => ipcRenderer.invoke("sunday-status"),
   sundaySetup: (choice: string) => ipcRenderer.invoke("sunday-setup", choice),
+  sundayRescanPlugins: () => ipcRenderer.invoke("sunday-rescan-plugins"),
   sundayConnect: () => ipcRenderer.invoke("sunday-connect"),
   sundayDisconnect: () => ipcRenderer.invoke("sunday-disconnect"),
   answerConfirm: (id: string, allowed: boolean, choice?: string) => ipcRenderer.invoke("confirm-answer", id, allowed, choice),
@@ -36,6 +36,11 @@ contextBridge.exposeInMainWorld("openagora", {
     ipcRenderer.on("open-app", handler);
     return () => ipcRenderer.removeListener("open-app", handler);
   },
+  onDialogEscape: (callback: () => void) => {
+    const handler = () => callback();
+    ipcRenderer.on("dialog-escape", handler);
+    return () => ipcRenderer.removeListener("dialog-escape", handler);
+  },
   /** App tabs: the main process owns each app's page; this page only says
    *  where it shows one. */
   tabs: {
@@ -47,7 +52,6 @@ contextBridge.exposeInMainWorld("openagora", {
     showWindow: (id: string) => ipcRenderer.invoke("tab-show-window", id),
     reload: (id: string) => ipcRenderer.invoke("tab-reload", id),
     close: (id: string) => ipcRenderer.invoke("tab-close", id),
-    url: (id: string) => ipcRenderer.invoke("tab-url", id),
     popped: () => ipcRenderer.invoke("tabs-popped"),
     onEvent: (callback: (event: unknown) => void) => {
       const handler = (_e: IpcRendererEvent, event: unknown) => callback(event);
@@ -67,10 +71,62 @@ contextBridge.exposeInMainWorld("openagora", {
     },
   },
   desk: {
+    list: () => ipcRenderer.invoke("desk-list"),
+    remove: (id: string) => ipcRenderer.invoke("desk-remove", id),
     addClipboard: () => ipcRenderer.invoke("desk-add-clipboard"),
     /** Files the user dropped on the panel, as their contents: OpenAgora
      *  never reads a file by a path a page gives it. */
     addFiles: (files: { name: string; data: Uint8Array }[]) => ipcRenderer.invoke("desk-add-files", files),
+    onChanged: (callback: () => void) => {
+      const handler = () => callback();
+      ipcRenderer.on("desk-changed", handler);
+      return () => ipcRenderer.removeListener("desk-changed", handler);
+    },
+  },
+  projects: {
+    list: () => ipcRenderer.invoke("projects-list"),
+    add: (path?: string, name?: string) => ipcRenderer.invoke("projects-add", path, name),
+    remove: (project: string) => ipcRenderer.invoke("projects-remove", project),
+    brief: (project: string) => ipcRenderer.invoke("projects-brief", project),
+    search: (query: string, project?: string, limit?: number) => ipcRenderer.invoke("projects-search", query, project, limit),
+    onChanged: (callback: () => void) => {
+      const handler = () => callback();
+      ipcRenderer.on("projects-changed", handler);
+      return () => ipcRenderer.removeListener("projects-changed", handler);
+    },
+  },
+  acp: {
+    status: () => ipcRenderer.invoke("acp-status"),
+    start: () => ipcRenderer.invoke("acp-start"),
+    globalCwd: () => ipcRenderer.invoke("acp-global-cwd"),
+    listSessions: (cwd?: string, cursor?: string) => ipcRenderer.invoke("acp-list-sessions", cwd, cursor),
+    newSession: (cwd?: string) => ipcRenderer.invoke("acp-new-session", cwd),
+    loadSession: (sessionId: string, cwd?: string) => ipcRenderer.invoke("acp-load-session", sessionId, cwd),
+    prompt: (sessionId: string, prompt: unknown[]) => ipcRenderer.invoke("acp-prompt", sessionId, prompt),
+    cancel: (sessionId: string) => ipcRenderer.invoke("acp-cancel", sessionId),
+    setModel: (sessionId: string, modelId: string) => ipcRenderer.invoke("acp-set-model", sessionId, modelId),
+    setMode: (sessionId: string, modeId: string) => ipcRenderer.invoke("acp-set-mode", sessionId, modeId),
+    answerPermission: (requestId: string, optionId: string | null) => ipcRenderer.invoke("acp-answer-permission", requestId, optionId),
+    onStatus: (callback: (status: unknown) => void) => {
+      const handler = (_e: IpcRendererEvent, status: unknown) => callback(status);
+      ipcRenderer.on("acp-status", handler);
+      return () => ipcRenderer.removeListener("acp-status", handler);
+    },
+    onUpdate: (callback: (update: unknown) => void) => {
+      const handler = (_e: IpcRendererEvent, update: unknown) => callback(update);
+      ipcRenderer.on("acp-update", handler);
+      return () => ipcRenderer.removeListener("acp-update", handler);
+    },
+    onPermission: (callback: (request: unknown) => void) => {
+      const handler = (_e: IpcRendererEvent, request: unknown) => callback(request);
+      ipcRenderer.on("acp-permission", handler);
+      return () => ipcRenderer.removeListener("acp-permission", handler);
+    },
+    onPermissionDone: (callback: (id: string) => void) => {
+      const handler = (_e: IpcRendererEvent, id: string) => callback(id);
+      ipcRenderer.on("acp-permission-done", handler);
+      return () => ipcRenderer.removeListener("acp-permission-done", handler);
+    },
   },
   desktopSettings: () => ipcRenderer.invoke("desktop-settings"),
   saveDesktopSettings: (value: unknown) => ipcRenderer.invoke("save-desktop-settings", value),
@@ -85,6 +141,28 @@ contextBridge.exposeInMainWorld("openagora", {
     disconnect: (app: string) => ipcRenderer.invoke("app-disconnect", app),
   },
   auditLog: () => ipcRenderer.invoke("audit-log"),
+  settingsSnapshot: () => ipcRenderer.invoke("settings-snapshot"),
+  daemonPush: () => ipcRenderer.invoke("daemon-push"),
+  onCatalogChanged: (callback: () => void) => {
+    const handler = () => callback();
+    ipcRenderer.on("catalog-changed", handler);
+    return () => ipcRenderer.removeListener("catalog-changed", handler);
+  },
+  onSundayChanged: (callback: () => void) => {
+    const handler = () => callback();
+    ipcRenderer.on("sunday-changed", handler);
+    return () => ipcRenderer.removeListener("sunday-changed", handler);
+  },
+  onBackgroundChanged: (callback: () => void) => {
+    const handler = () => callback();
+    ipcRenderer.on("background-changed", handler);
+    return () => ipcRenderer.removeListener("background-changed", handler);
+  },
+  onDaemonCapabilities: (callback: (push: boolean) => void) => {
+    const handler = (_e: IpcRendererEvent, push: boolean) => callback(push);
+    ipcRenderer.on("daemon-capabilities", handler);
+    return () => ipcRenderer.removeListener("daemon-capabilities", handler);
+  },
   background: {
     indicator: () => ipcRenderer.invoke("background-indicator"),
     status: () => ipcRenderer.invoke("background-status"),
@@ -103,6 +181,7 @@ contextBridge.exposeInMainWorld("openagora", {
     state: () => ipcRenderer.invoke("memory-state"),
     use: (provider: string) => ipcRenderer.invoke("memory-use", provider),
     off: () => ipcRenderer.invoke("memory-off"),
+    wiki: (on: boolean) => ipcRenderer.invoke("memory-wiki", on),
     digest: (on: boolean) => ipcRenderer.invoke("memory-digest", on),
     revokeSessions: (agent: string) => ipcRenderer.invoke("sessions-revoke", agent),
   },

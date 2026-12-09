@@ -1,7 +1,7 @@
 // Updating OpenAgora itself from its GitHub releases: check in the background,
 // download when the user clicks Update, and install on restart.
 
-import { app, BrowserWindow, ipcMain } from "electron";
+import { app, type BrowserWindow, type IpcMainInvokeEvent } from "electron";
 import { autoUpdater } from "electron-updater";
 
 export type UpdateState =
@@ -15,18 +15,25 @@ export type UpdateState =
 
 const CHECK_EVERY_MS = 6 * 60 * 60 * 1000;
 
-/** Call once, when the app is ready; every window hears about updates. */
-export function registerUpdater(): void {
+export interface UpdaterHost {
+  handle: (channel: string, listener: (event: IpcMainInvokeEvent, ...args: unknown[]) => unknown) => void;
+  windows: () => BrowserWindow[];
+}
+
+/** Call once, when the app is ready; only OpenAgora's own windows hear about updates. */
+export function registerUpdater(host: UpdaterHost): void {
   const current = app.getVersion();
   // Development builds have no release to update from.
   let state: UpdateState = app.isPackaged ? { kind: "idle", current } : { kind: "unsupported", current };
   let version = "";
   const set = (next: UpdateState) => {
     state = next;
-    for (const window of BrowserWindow.getAllWindows()) window.webContents.send("update-state", state);
+    for (const window of host.windows()) {
+      if (!window.isDestroyed()) window.webContents.send("update-state", state);
+    }
   };
 
-  ipcMain.handle("update-state", () => state);
+  host.handle("update-state", () => state);
   if (state.kind === "unsupported") return;
 
   autoUpdater.autoDownload = false;
@@ -58,13 +65,13 @@ export function registerUpdater(): void {
     // Failures arrive through the "error" event as well.
     autoUpdater.checkForUpdates().catch(() => {});
   };
-  ipcMain.handle("update-check", check);
-  ipcMain.handle("update-download", () => {
+  host.handle("update-check", check);
+  host.handle("update-download", () => {
     if (state.kind !== "available") return;
     set({ kind: "downloading", current, version, percent: 0 });
     autoUpdater.downloadUpdate().catch(() => {});
   });
-  ipcMain.handle("update-install", () => {
+  host.handle("update-install", () => {
     if (state.kind === "ready") autoUpdater.quitAndInstall();
   });
 

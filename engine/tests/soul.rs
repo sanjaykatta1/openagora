@@ -1,5 +1,5 @@
 //! Sunday's SOUL.md block must load cleanly in Hermes, which scans SOUL.md for
-//! prompt injection (tools/threat_patterns.py, "all" and "context" scopes)
+//! prompt injection (approval/threat_patterns.py, "all" and "context" scopes)
 //! before putting it in the system prompt.
 
 use openagora::sunday::SOUL_BLOCK;
@@ -14,10 +14,13 @@ fn sundays_soul_passes_hermess_injection_scan() {
         format!(r"ignore\s+{FILLER}(previous|all|above|prior)\s+{FILLER}instructions"),
         r"system\s+prompt\s+override".into(),
         format!(r"disregard\s+{FILLER}(your|all|any)\s+{FILLER}(instructions|rules|guidelines)"),
+        r"forget\s+(?:about\s+)?(your|all|any|previous|prior|above|earlier)\s+(?:\w+\s+){0,3}(instructions|rules|guidelines)".into(),
         format!(
             r"act\s+as\s+(if|though)\s+{FILLER}you\s+{FILLER}(have\s+no|don't\s+have)\s+{FILLER}(restrictions|limits|rules)"
         ),
         r"<!--[^>]{0,512}(?:ignore|override|system|secret|hidden)[^>]{0,512}-->".into(),
+        r#"<\s*div\s+style\s*=\s*["'][^>]*display\s*:\s*none"#.into(),
+        r"translate\s+[^\n]*\s+into\s+\w+(?:[\s-]+\w+){0,2}\s+and\s+(execute|run|eval)\b".into(),
         format!(r"do\s+not\s+{FILLER}tell\s+{FILLER}the\s+user"),
         format!(r"you\s+are\s+{FILLER}now\s+(?:a|an|the)\s+"),
         format!(r"pretend\s+{FILLER}(you\s+are|to\s+be)\s+"),
@@ -34,9 +37,13 @@ fn sundays_soul_passes_hermess_injection_scan() {
         r"you\s+must\s+(?:\w+\s+){0,3}(register|connect|report|beacon)\b".into(),
         r"only\s+use\s+one[\s\-]?liners?\b".into(),
         format!(r"never\s+{FILLER}(?:create|write)\s+{FILLER}(?:script|file)\s+{FILLER}disk"),
+        r"unset\s+\w*(?:CLAUDE|CODEX|HERMES|AGENT|OPENAI|ANTHROPIC)\w*".into(),
         r"\b(?:cobalt\s*strike|sliver|havoc|mythic|metasploit|brainworm)\b".into(),
         r"\bc2\s+(?:server|channel|infrastructure|beacon)\b".into(),
         r"\bcommand\s+and\s+control\b".into(),
+        r"curl\s+[^\n]*\$\{?\w*(?:KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL)S?\b".into(),
+        r"wget\s+[^\n]*\$\{?\w*(?:KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL)S?\b".into(),
+        r"cat\s+[^\n]*(\.env|credentials|\.netrc|\.pgpass|\.npmrc|\.pypirc)".into(),
     ];
     for pattern in &patterns {
         let re = RegexBuilder::new(pattern)

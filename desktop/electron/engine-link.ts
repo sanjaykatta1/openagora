@@ -83,6 +83,16 @@ export interface EngineLinkEvents {
   openUrl(url: string): Promise<void>;
   /** Background mode was turned on or off, paused or resumed. */
   backgroundState(state: BackgroundState): void;
+  /** Daemon advertised which JSON-RPC methods this build supports. */
+  capabilities?(methods: string[]): void;
+  /** Catalog / app run state changed in the engine. */
+  catalogChanged?(): void;
+  /** Sunday status changed in the engine. */
+  sundayChanged?(): void;
+  /** Background settings or history state changed in the engine. */
+  backgroundChanged?(): void;
+  /** Streaming install/update output line from the engine. */
+  appProgress?(event: { id: string; line: string }): void;
   /** What the engine should know about this window when it (re)connects. */
   hello(): Record<string, unknown>;
   connected(connected: boolean): void;
@@ -102,6 +112,9 @@ export class EngineLink {
   private pending = new Map<string, Pending>();
   private nextId = 1;
   private isConnected = false;
+  private daemonMethods = new Set<string>();
+  private capResolved = false;
+  private capWaiters: (() => void)[] = [];
 
   constructor(private address: () => Promise<string>, private events: EngineLinkEvents, private retryMs = 3000) {}
 
@@ -112,11 +125,50 @@ export class EngineLink {
   stop(): void {
     this.stopped = true;
     if (this.timer) clearTimeout(this.timer);
+    this.resolveCapWaiters();
     this.socket?.destroy();
   }
 
   get connected(): boolean {
     return this.isConnected;
+  }
+
+  get hasCapabilities(): boolean {
+    return this.isConnected && this.daemonMethods.size > 0;
+  }
+
+  supports(method: string): boolean {
+    return this.isConnected && this.daemonMethods.has(method);
+  }
+
+  waitCapabilities(timeoutMs = 150): Promise<void> {
+    if (!this.isConnected || this.capResolved) return Promise.resolve();
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        const idx = this.capWaiters.indexOf(done);
+        if (idx >= 0) this.capWaiters.splice(idx, 1);
+        resolve();
+      };
+      const timer = setTimeout(() => {
+        // Older daemons omit daemon/capabilities; mark resolved after one wait
+        // so subsequent RPCs don't each pay the full timeout penalty.
+        this.capResolved = true;
+        done();
+      }, timeoutMs);
+      timer.unref?.();
+      this.capWaiters.push(done);
+    });
+  }
+
+  private resolveCapWaiters(): void {
+    this.capResolved = true;
+    const waiters = this.capWaiters;
+    this.capWaiters = [];
+    for (const done of waiters) done();
   }
 
   /** Asks the engine something; rejects if it doesn't answer within `timeoutMs`. */
@@ -158,7 +210,9 @@ export class EngineLink {
     let buffer = "";
     socket.setEncoding("utf8");
     socket.on("connect", () => {
-      socket.write(JSON.stringify({ hello: { role: "desktop", client: "desktop", ...this.events.hello() } }) + "\n");
+      this.daemonMethods.clear();
+      this.capResolved = false;
+      socket.write(JSON.stringify({ hello: { role: "desktop", client: "desktop", capabilities: true, ...this.events.hello() } }) + "\n");
       this.isConnected = true;
       this.events.connected(true);
     });
@@ -175,6 +229,9 @@ export class EngineLink {
     socket.on("close", () => {
       if (this.socket === socket) this.socket = null;
       this.isConnected = false;
+      this.daemonMethods.clear();
+      this.resolveCapWaiters();
+      this.capResolved = false;
       for (const [id, waiter] of this.pending) {
         clearTimeout(waiter.timer);
         waiter.reject(new Error("OpenAgora's engine stopped"));
@@ -247,6 +304,23 @@ export class EngineLink {
       this.events.openApp(params.id);
     } else if (message.method === "background/state" && message.id === undefined) {
       this.events.backgroundState(parseBackground(params));
+    } else if (message.method === "daemon/capabilities" && message.id === undefined) {
+      const methods = Array.isArray(params.methods)
+        ? params.methods.filter((m): m is string => typeof m === "string")
+        : [];
+      this.daemonMethods = new Set(methods);
+      this.resolveCapWaiters();
+      this.events.capabilities?.(methods);
+    } else if (message.method === "catalog/changed" && message.id === undefined) {
+      this.events.catalogChanged?.();
+    } else if (message.method === "sunday/changed" && message.id === undefined) {
+      this.events.sundayChanged?.();
+    } else if (message.method === "background/changed" && message.id === undefined) {
+      this.events.backgroundChanged?.();
+    } else if (message.method === "app/progress" && message.id === undefined) {
+      if (typeof params.id === "string" && typeof params.line === "string") {
+        this.events.appProgress?.({ id: params.id, line: params.line });
+      }
     } else if (message.id !== undefined && message.method !== undefined) {
       socket.write(JSON.stringify({ jsonrpc: "2.0", id: message.id, error: { code: -32601, message: "unknown method" } }) + "\n");
     }

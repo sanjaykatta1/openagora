@@ -23,9 +23,15 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo build --locked --manifest-path engine/Cargo.toml
       - name: Test the real Handy release without FUSE
+        # The engine looks up Handy's latest release on GitHub's API, which
+        # refuses unauthenticated runners once their shared address has made
+        # 60 requests an hour. This job's token can only read this repository
+        # and expires with the job.
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           mkdir -p evidence
-          docker run --rm \
+          docker run --rm -e GITHUB_TOKEN \
             -v "$PWD:/src:ro" -v "$PWD/evidence:/evidence" \
             ubuntu:${{ matrix.ubuntu }} bash /src/packaging/tests/handy-linux-container.sh
       - name: Keep startup logs, release provenance and window evidence

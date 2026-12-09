@@ -140,7 +140,7 @@ openagora grants              the apps Sunday may see: list, allow, revoke
 openagora never               the never-capture list: list, add, remove
 openagora agents              coding agents: list, setup, remove (their own commands), add, forget
 openagora sessions            your coding sessions as Sunday reads them; allow, revoke Sunday's reading
-openagora sunday memory       Sunday's memory: status; use holographic; off; the digest on or off
+openagora sunday memory       Sunday's memory: status; use holographic; off; Memory Wiki on/off; the digest on or off
 openagora connect <app>       connect OpenAgora to an app that signs agents in with OAuth (T3 Code)
 openagora disconnect <app>    forget that sign-in
 openagora connections         the apps OpenAgora is connected to
@@ -151,7 +151,7 @@ Details as built:
 - `install` shows the listing and its steps and asks first (`--yes` skips the
   question; without a terminal it refuses unless `--yes` is given). Downloads
   come from the app's latest GitHub release and are checked against the SHA-256
-  digest GitHub publishes. Any failure removes the app's folder, so a failed
+  digest GitHub publishes; an asset without one is refused. Any failure removes the app's folder, so a failed
   install leaves nothing behind. The agent is never reinstalled over an existing
   install: if it is already on the computer, `install` adopts it.
 - `adopt` records an app whose `provides` is already present. Uninstalling an
@@ -228,8 +228,10 @@ Details as built:
   move. `disconnect` removes only those.
 - **Skills:** `sunday/skills/` in this repo, written to `<data>/sunday/skills/`
   on connect and whenever the engine service starts: `openagora-apps` (the store
-  tools) and `openagora-desk` (capture and the desk). Each is shown only when its
-  tools are present (`metadata.hermes.requires_tools`).
+  tools), `openagora-desk` (capture and the desk), `openagora-handoff` and
+  `openagora-memory`. They don't declare `metadata.hermes.requires_tools`: Hermes
+  defers MCP tools behind `tool_search` and hides any skill whose required tool
+  is deferred. Disconnecting removes the folder from `skills.external_dirs`.
 - **Inherited descriptors:** the engine marks every file descriptor it inherited
   (beyond stdin, stdout and stderr) close-on-exec at startup, so the engine
   service and the apps it starts don't hold open files, pipes or sockets of
@@ -518,6 +520,19 @@ Three layers, as the issue lays out; Hermes holds the memory itself.
   with its Python packages) and `hermes -p sunday memory setup holographic`.
   It needs Hermes 0.21.5 or later. `openagora sunday memory off` runs `hermes
   -p sunday memory off`; Holographic's facts stay in the profile.
+- **Browsing memory & session history: Memory Wiki** (`hermes-memory-wiki`).
+  `openagora sunday memory wiki on` (or Settings → Memory), after a yes, installs
+  and enables `hermes-memory-wiki` for Sunday (`hermes -p sunday plugins install
+  hermes-memory-wiki --enable --yes-deps`, or `hermes -p sunday plugins enable
+  memory-wiki` if already present). It needs Hermes 0.21.6 or later. It adds a
+  read-only **Memory Wiki** tab at `/memory-wiki` in Sunday's dashboard showing
+  auto-compiled subject pages, daily logs from Sunday's `state.db`, and
+  persistent memory (`MEMORY.md` / `USER.md`) with zero extra LLM calls; OpenAgora
+  calls `/api/dashboard/plugins/rescan` on toggle and before opening
+  `/memory-wiki`. If Sunday's dashboard was already running, restart Sunday if
+  backend `/api/plugins/memory-wiki/*` routes need to load (or unload on disable).
+  `openagora sunday memory wiki off` runs `hermes -p sunday plugins disable
+  memory-wiki`. Actions are in the audit log (`memory_wiki`).
 - **Keeping memory fresh: the digest.** `openagora sunday memory digest on`
   (after a yes) lets Sunday always read the agents' sessions, and while
   OpenAgora runs, every two hours when a session changed, it runs one turn of
@@ -552,7 +567,9 @@ logs.
 
 **Built (phase 1).**
 
-- **Hermes only for now.** Other personal agents are listed as "Coming soon".
+- **Hermes only for now.** On first launch Sunday's page asks **Use Sunday** or
+  **Not now** (`personal-agent.json`); an earlier choice of another agent asks
+  again.
 - **One profile.** OpenAgora runs `hermes -p sunday …` only. Without Hermes, it
   installs it from the store and creates the profile
   (`hermes profile create sunday --no-alias`). With an existing Hermes it adopts
@@ -560,7 +577,7 @@ logs.
   copies settings, keys, `SOUL.md`, skills and memory but not history). Messaging
   bots are copied only on request (`--clone-channels`), because a bot can belong
   to only one profile. Model logins are shared from Hermes's root auth.
-- **Minimum Hermes 0.21.3**, offering `hermes update` when older.
+- **Minimum Hermes 0.21.3** (tested through `v1.0.0` "Olympus"), checking `hermes --version` when the `hermes` binary changes or no cached version is saved and offering `hermes update` when older.
 - **Identity.** A marked, OpenAgora-managed block at the top of the profile's
   `SOUL.md` (source: `sunday/SOUL.md`) says its name is Sunday on every surface,
   what OpenAgora is and Sunday's job, and the rules: confirm before installing,
@@ -569,10 +586,10 @@ logs.
   is kept.
 - **Home screen.** Hermes's dashboard for Sunday's profile
   (`hermes -p sunday dashboard --isolated …`, opened with `?profile=sunday`),
-  labelled Sunday, with a "powered by Hermes Agent from Nous Research" credit
-  and its license (also in the dashboard's bar, Sunday's panel, Settings, the
-  agent chooser and OpenAgora's About box). An install,
-  update, choice or start screen comes first when needed.
+  labelled Sunday. Until it runs, Sunday's page shows one step at a time
+  (install, update, how to start, start), under the credit "Hermes Agent by
+  Nous Research"; Settings → Sunday links Hermes's source and license, and so
+  does OpenAgora's About box.
 - **Settings → Sunday** opens Hermes's own pages for the profile (Models,
   Channels, Pairing, Skills, Plugins, MCP, Cron, Config, Keys, Sessions, Logs,
   System) and shows the gateway status Hermes reports.
@@ -633,9 +650,9 @@ or `denied`). The broker checks every capture against the user's grants and the
 never-capture list, asks when needed, and logs it (built: phase 3), and every
 handoff to a coding agent or app, task and app action too (built: phase 4).
 Allowed apps and handoffs can be taken back, and the never-capture list
-extended, in Settings → What Sunday can see; reading coding sessions in Settings
-→ Memory; and the audit log is in Settings → Activity, newest first, filtered by
-who asked and by words (built: phase 6).
+extended, in Settings → Privacy; reading coding sessions in Settings → Memory;
+and the audit log is in Settings → Activity, newest first, filtered by who asked
+and by words (built: phase 6).
 
 ## 7. Shell
 
@@ -648,14 +665,21 @@ who asked and by words (built: phase 6).
   redirect away from 127.0.0.1/localhost opens in the default browser instead.
   OpenAgora's own dialogs hide the app's view while they are open, so it never
   covers them.
-- **Settings** (built): Sunday's Hermes pages; What Sunday can see (the
-  shortcut, keeping OpenAgora in the menu bar or tray, opening it at login,
-  macOS Screen Recording and Accessibility permission, allowed apps and
-  handoffs, the never-capture list); Coding agents (each agent found on this
-  computer, set up or removed with its own command, shown first; apps that take
-  work, connected on their own approval page); Memory (phase 5); Background
-  mode and Activity, the audit log (phase 6); the personal-agent choice;
-  removing Sunday.
+- **Settings** (built), in tabs; Sunday's show only to people who use Sunday:
+  General (Sunday's shortcut, recorded by pressing it; keeping OpenAgora in the
+  menu bar or tray; opening it at login); Sunday (connecting it to OpenAgora,
+  Hermes's gateway status and pages, stopping using or removing Sunday);
+  Privacy (macOS Screen Recording and Accessibility permission, allowed apps
+  and handoffs, the never-capture list); Coding agents (each agent found on
+  this computer, connected or disconnected with its own command, shown first;
+  apps that take work, connected on their own approval page); Memory
+  (Holographic, the digest, background mode, reading coding sessions; phases 5
+  and 6); Activity, the audit log (phase 6).
+- **On screen, words only where the screen can't say it.** Titles say what a
+  page is and buttons what they do; a change the page shows (a switch, a row
+  that appears) isn't announced again. Every consent shows the exact commands
+  that will run. The toast is for failures, and for work that finishes out of
+  sight (installs, updates, removals).
 - **Opening at login** (built: phase 6; the issue's default: off, with a
   setting): macOS and Windows through Electron's login items, Linux through
   OpenAgora's own XDG autostart entry (`~/.config/autostart/openagora.desktop`,

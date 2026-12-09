@@ -7,6 +7,7 @@ const http = require('node:http');
 const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
+const { pathToFileURL } = require('node:url');
 const { _electron: electron } = require('playwright-core');
 
 /** A stand-in for Hermes's dashboard: answers every page and logs the request. */
@@ -93,9 +94,15 @@ function freshFakeState(overrides = {}) {
     present: false, installed: false, adopted: false, clean: false, version: '0.21.6',
     setup: 'unknown', running: false, dashboardUrl: null, pid: null, connected: false,
     extraApps: [], calls: [], grants: [], never: [], agents: [], connections: [], audit: [],
+    projects: [], deskItems: [], acpAvailable: true, acpSessions: [],
     background: { on: false, paused: false, keep_days: 7, captures: 0, bytes: 0 },
     memory: {
       provider: null, digest: false, sessions: [],
+      wiki: {
+        installed: false, enabled: false, needs: '0.21.6', route: '/memory-wiki',
+        enable_commands: ['hermes -p sunday plugins install hermes-memory-wiki --enable --yes-deps'],
+        disable_commands: ['hermes -p sunday plugins disable memory-wiki'],
+      },
       providers: [{ id: 'holographic', name: 'Holographic', needs: '0.21.5', commands: [
         'hermes -p sunday plugins install holographic --enable --yes-deps', 'hermes -p sunday memory setup holographic',
       ] }],
@@ -117,15 +124,21 @@ async function launch({ directory, fake, daemon }) {
   const page = await app.firstWindow();
   const errors = [];
   page.on('pageerror', (e) => errors.push(e.message));
+  // The first page may already be asking the engine: leave it before the
+  // fake takes over, so the fake's state is only ever used by the page under
+  // test (a question the first page asked could use up a planned failure).
+  const index = pathToFileURL(path.resolve(__dirname, '..', 'dist', 'renderer', 'index.html')).href;
+  await page.waitForURL(index);
+  await page.goto('about:blank');
   if (fake) await installFakeEngine(app, fake);
-  await page.reload();
+  await page.goto(index);
   return { app, page, errors };
 }
 
 /** Swaps the engine-backed IPC handlers for a fake that keeps its state in
  *  globalThis.fake inside the main process. */
 async function installFakeEngine(app, state) {
-  await app.evaluate(({ ipcMain }, initial) => {
+  await app.evaluate(({ ipcMain, BrowserWindow }, initial) => {
     globalThis.fake = initial;
     const f = () => globalThis.fake;
     const listing = () => ({
@@ -138,6 +151,43 @@ async function installFakeEngine(app, state) {
       pid: f().running ? f().pid : null, url: f().running ? f().dashboardUrl : null, home_url: f().running ? f().dashboardUrl : null,
     });
     const ok = { ok: true, stdout: '', stderr: '' };
+    const semverOk = (v, min) => {
+      const parse = (s) => {
+        const noBuild = String(s).split('+')[0];
+        const dash = noBuild.indexOf('-');
+        const coreStr = dash >= 0 ? noBuild.slice(0, dash) : noBuild;
+        const pre = dash >= 0 ? noBuild.slice(dash + 1) : null;
+        if (pre !== null && (!pre || pre.split('.').some((p) => !p))) return null;
+        const core = coreStr.split('.');
+        if (core.length !== 3) return null;
+        const nums = core.map((n) => (/^\d+$/.test(n) ? Number(n) : NaN));
+        return nums.every(Number.isFinite) ? { nums, pre } : null;
+      };
+      const cmpPre = (a, b) => {
+        const ap = a.split('.');
+        const bp = b.split('.');
+        for (let i = 0; i < Math.max(ap.length, bp.length); i++) {
+          if (i >= ap.length) return -1;
+          if (i >= bp.length) return 1;
+          const an = /^\d+$/.test(ap[i]);
+          const bn = /^\d+$/.test(bp[i]);
+          if (an && bn && Number(ap[i]) !== Number(bp[i])) return Number(ap[i]) - Number(bp[i]);
+          if (an !== bn) return an ? -1 : 1;
+          if (ap[i] !== bp[i]) return ap[i] < bp[i] ? -1 : 1;
+        }
+        return 0;
+      };
+      const a = parse(v);
+      const b = parse(min);
+      if (!a || !b) return null;
+      for (let i = 0; i < 3; i++) {
+        if (a.nums[i] !== b.nums[i]) return a.nums[i] > b.nums[i];
+      }
+      if (a.pre === null && b.pre === null) return true;
+      if (a.pre === null) return true;
+      if (b.pre === null) return false;
+      return cmpPre(a.pre, b.pre) >= 0;
+    };
     const handle = (channel, fn) => { ipcMain.removeHandler(channel); ipcMain.handle(channel, fn); };
     handle('catalog', () => [listing(), ...f().extraApps]);
     handle('sunday-status', () => ({
@@ -145,7 +195,7 @@ async function installFakeEngine(app, state) {
       hermes: f().present ? '/home/test/.local/bin/hermes' : null,
       installed: f().installed, adopted: f().adopted, ask_how_to_start: !(f().installed && f().clean),
       version: f().present ? f().version : null, min_version: '0.21.3',
-      version_ok: f().present ? f().version >= '0.21.3' : null,
+      version_ok: f().present ? semverOk(f().version, '0.21.3') : null,
       setup: f().present ? f().setup : 'unknown',
       profile_dir: f().setup === 'missing' ? null : '/home/test/.hermes/profiles/sunday',
       connected: f().connected,
@@ -174,7 +224,17 @@ async function installFakeEngine(app, state) {
       return ok;
     });
     handle('stop', (_e, id) => { f().calls.push(['stop', id]); f().running = false; return ok; });
-    handle('update-app', (_e, id) => { f().calls.push(['update-app', id]); f().version = '0.21.6'; return ok; });
+    handle('update-app', (_e, id) => { f().calls.push(['update-app', id]); f().version = '1.0.0'; return ok; });
+    const rescanDashboard = async () => {
+      if (!f().running || !f().dashboardUrl) return;
+      const endpoint = new URL('/api/dashboard/plugins/rescan', f().dashboardUrl);
+      endpoint.searchParams.set('profile', 'sunday');
+      await fetch(endpoint).catch(() => {});
+    };
+    handle('sunday-rescan-plugins', async () => {
+      f().calls.push(['sunday-rescan-plugins']);
+      await rescanDashboard();
+    });
     handle('uninstall', (_e, id) => {
       f().calls.push(['uninstall', id]);
       f().installed = false; f().adopted = false; f().running = false; f().setup = 'missing';
@@ -239,6 +299,15 @@ async function installFakeEngine(app, state) {
     handle('memory-state', () => f().memory);
     handle('memory-use', (_e, provider) => { f().calls.push(['memory-use', provider]); f().memory.provider = provider; return ok; });
     handle('memory-off', () => { f().calls.push(['memory-off']); f().memory.provider = null; return ok; });
+    handle('memory-wiki', async (_e, on) => {
+      f().calls.push(['memory-wiki', on]);
+      const wiki = f().memory.wiki;
+      wiki.installed = true;
+      wiki.enabled = on;
+      wiki.enable_commands = ['hermes -p sunday plugins enable memory-wiki'];
+      await rescanDashboard();
+      return ok;
+    });
     handle('memory-digest', (_e, on) => {
       f().calls.push(['memory-digest', on]);
       f().memory.digest = on;
@@ -250,8 +319,109 @@ async function installFakeEngine(app, state) {
       f().memory.sessions = f().memory.sessions.map((s) => (s.agent === agent ? { ...s, always: false } : s));
       return ok;
     });
-    handle('agent-availability', () => ({ detected: true, launchable: true }));
     handle('launch-agent', (_e, id, action) => { f().calls.push(['launch-agent', id, action]); });
+
+    const broadcast = (channel, ...args) => {
+      for (const w of BrowserWindow.getAllWindows()) {
+        if (!w.isDestroyed()) w.webContents.send(channel, ...args);
+      }
+    };
+    const acpState = () => (f().acpAvailable
+      ? { state: 'ready', available: true, error: null, protocolVersion: 1, agentInfo: { name: 'hermes-agent', version: f().version } }
+      : { state: 'unavailable', available: false, error: 'Hermes ACP unavailable in test', protocolVersion: null, agentInfo: null });
+    handle('projects-list', () => ({ projects: f().projects }));
+    handle('projects-add', (_e, targetPath, name) => {
+      const p = targetPath || f().pickProjectPath;
+      if (!p) return { canceled: true };
+      const baseName = String(p).replace(/[\\/]+$/, '').split(/[\\/]/).pop() || 'project';
+      const proj = {
+        id: (name || baseName).toLowerCase().replace(/[^a-z0-9]+/g, '-'),
+        name: name || baseName,
+        root: p, pinned: true, exists: true, branch: 'main', worktrees: [],
+        sources: ['pinned'], session_count: 2, last_activity: 1760000000,
+      };
+      f().projects = [proj, ...f().projects.filter((x) => x.root !== p)];
+      f().calls.push(['projects-add', p]);
+      broadcast('projects-changed');
+      return { project: proj };
+    });
+    handle('projects-remove', (_e, id) => {
+      f().calls.push(['projects-remove', id]);
+      f().projects = f().projects.filter((p) => p.id !== id);
+      broadcast('projects-changed');
+      return { removed: true };
+    });
+    handle('projects-brief', (_e, id) => {
+      const proj = f().projects.find((p) => p.id === id) ?? f().projects[0];
+      return { brief: { project: proj, dirty_files: [' M src/app.ts'], recent_commits: [{ sha: 'deadbeef1234', author_ts: 1760000000, subject: 'Initial commit' }], docs: [], recent_sessions: [] } };
+    });
+    handle('projects-search', (_e, query) => {
+      const q = String(query || '').toLowerCase();
+      const hits = f().projectSearchHits;
+      if (hits && q) {
+        return {
+          results: {
+            query,
+            sessions: (hits.sessions || []).filter((s) => JSON.stringify(s).toLowerCase().includes(q)),
+            commits: (hits.commits || []).filter((c) => JSON.stringify(c).toLowerCase().includes(q)),
+          },
+        };
+      }
+      return { results: { query, sessions: [], commits: [] } };
+    });
+    handle('desk-list', () => ({ items: f().deskItems }));
+    handle('desk-remove', (_e, id) => {
+      f().calls.push(['desk-remove', id]);
+      f().deskItems = f().deskItems.filter((i) => i.id !== id);
+      broadcast('desk-changed');
+      return { removed: true };
+    });
+    handle('acp-status', () => acpState());
+    handle('acp-start', () => { broadcast('acp-status', acpState()); return acpState(); });
+    handle('acp-global-cwd', () => '/tmp/openagora-all-projects');
+    handle('acp-list-sessions', (_e, cwd) => ({ sessions: f().acpSessions.filter((s) => !cwd || s.cwd === cwd) }));
+    handle('acp-new-session', (_e, cwd) => {
+      const sessionId = `fake-acp-${(f().acpSessions.length || 0) + 1}`;
+      const created = { sessionId, cwd: cwd || '/tmp/openagora-all-projects', title: 'New chat' };
+      f().acpSessions.unshift(created);
+      return {
+        sessionId,
+        models: { currentModelId: 'gpt-5', availableModels: [{ modelId: 'gpt-5', name: 'GPT-5' }] },
+        modes: { currentModeId: 'default', availableModes: [{ id: 'default', name: 'Default' }, { id: 'accept_edits', name: 'Accept Edits' }] },
+      };
+    });
+    handle('acp-load-session', () => ({
+      models: { currentModelId: 'gpt-5', availableModels: [{ modelId: 'gpt-5', name: 'GPT-5' }] },
+      modes: { currentModeId: 'default', availableModes: [{ id: 'default', name: 'Default' }, { id: 'accept_edits', name: 'Accept Edits' }] },
+    }));
+    handle('acp-prompt', async (_e, sessionId, prompt) => {
+      f().calls.push(['acp-prompt', sessionId, prompt]);
+      const reply = f().acpReply;
+      if (reply && typeof reply === 'object') {
+        if (reply.thought) {
+          broadcast('acp-update', { sessionId, update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: reply.thought } } });
+        }
+        if (reply.toolCall) {
+          broadcast('acp-update', { sessionId, update: { sessionUpdate: 'tool_call', ...reply.toolCall, status: 'in_progress' } });
+          await new Promise((r) => setTimeout(r, 20));
+          broadcast('acp-update', { sessionId, update: { sessionUpdate: 'tool_call_update', toolCallId: reply.toolCall.toolCallId, status: 'completed' } });
+        }
+        if (reply.text) {
+          broadcast('acp-update', { sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: reply.text } } });
+        }
+        return { stopReason: 'end_turn' };
+      }
+      broadcast('acp-update', { sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Fake ACP reply.' } } });
+      return { stopReason: 'end_turn' };
+    });
+    handle('acp-cancel', (_e, sessionId) => { f().calls.push(['acp-cancel', sessionId]); });
+    handle('acp-set-model', (_e, sessionId, modelId) => { f().calls.push(['acp-set-model', sessionId, modelId]); });
+    handle('acp-set-mode', (_e, sessionId, modeId) => { f().calls.push(['acp-set-mode', sessionId, modeId]); });
+    handle('acp-answer-permission', (_e, requestId, optionId) => {
+      f().calls.push(['acp-answer-permission', requestId, optionId]);
+      broadcast('acp-permission-done', requestId);
+      return true;
+    });
   }, state);
 }
 

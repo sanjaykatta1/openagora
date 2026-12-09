@@ -640,6 +640,17 @@ fn sunday_keeps_what_it_remembers_and_a_digest_keeps_it_fresh() {
             "hermes -p sunday memory setup holographic",
         ]}])
     );
+    assert_eq!(
+        status["wiki"],
+        json!({
+            "installed": false,
+            "enabled": false,
+            "needs": "0.21.6",
+            "route": "/memory-wiki",
+            "enable_commands": ["hermes -p sunday plugins install hermes-memory-wiki --enable --yes-deps"],
+            "disable_commands": ["hermes -p sunday plugins disable memory-wiki"],
+        })
+    );
     assert_eq!(status["digest"], false);
     let agents: Vec<(&str, bool)> = status["sessions"]
         .as_array()
@@ -652,11 +663,9 @@ fn sunday_keeps_what_it_remembers_and_a_digest_keeps_it_fresh() {
     let skills = env
         .data
         .join("sunday/skills/openagora/openagora-memory/SKILL.md");
-    assert!(
-        fs::read_to_string(&skills)
-            .unwrap()
-            .contains("requires_tools: [mcp__openagora__coding_activity]")
-    );
+    let skill = fs::read_to_string(&skills).unwrap();
+    assert!(skill.contains("coding_activity"));
+    assert!(!skill.contains("requires_tools"));
 
     // Long-term memory: Holographic, only after a yes, and only on a Hermes
     // new enough for it.
@@ -828,5 +837,637 @@ fn sunday_keeps_what_it_remembers_and_a_digest_keeps_it_fresh() {
         rows.iter()
             .any(|r| r.starts_with("memory_provider holographic failed: ")),
         "{rows:?}"
+    );
+}
+
+#[test]
+fn sunday_reads_gemini_codex_zst_and_tail_first_sessions() {
+    let mut env = Env::new();
+    env.env("GEMINI_CLI_HOME", "");
+    env.env("CODEX_HOME", "");
+
+    // Seed an archived Codex .jsonl.zst session.
+    const ZST_ROLLOUT: &[u8] = &[
+        40, 181, 47, 253, 4, 88, 125, 9, 0, 150, 19, 60, 34, 48, 107, 157, 3, 136, 81, 92, 191,
+        216, 46, 141, 231, 52, 170, 120, 23, 191, 67, 187, 18, 220, 217, 1, 180, 253, 255, 250,
+        255, 76, 56, 48, 128, 75, 225, 49, 0, 51, 0, 51, 0, 235, 79, 123, 35, 215, 31, 133, 18, 67,
+        227, 19, 185, 246, 58, 231, 193, 198, 188, 252, 92, 223, 200, 232, 39, 114, 132, 101, 89,
+        203, 178, 22, 198, 160, 97, 146, 133, 73, 2, 154, 165, 121, 174, 71, 167, 205, 235, 90,
+        191, 17, 16, 182, 227, 96, 51, 197, 220, 118, 115, 150, 31, 140, 188, 19, 64, 3, 81, 85,
+        213, 155, 31, 148, 214, 93, 120, 174, 71, 236, 233, 164, 208, 13, 122, 34, 143, 48, 98, 37,
+        186, 86, 28, 24, 147, 52, 63, 36, 139, 125, 32, 123, 6, 137, 24, 85, 97, 19, 231, 90, 169,
+        41, 114, 91, 159, 120, 144, 199, 113, 188, 132, 136, 181, 22, 228, 107, 208, 10, 228, 113,
+        28, 207, 245, 166, 226, 107, 79, 228, 17, 107, 141, 14, 67, 138, 81, 157, 190, 39, 114, 73,
+        82, 230, 72, 1, 136, 170, 122, 226, 181, 124, 150, 117, 39, 246, 8, 32, 109, 154, 130, 235,
+        90, 103, 83, 144, 129, 109, 196, 114, 209, 20, 207, 245, 68, 190, 144, 50, 175, 115, 166,
+        101, 10, 98, 231, 244, 219, 134, 93, 152, 63, 111, 128, 167, 22, 0, 36, 107, 6, 193, 136,
+        59, 216, 131, 147, 105, 17, 136, 216, 6, 67, 4, 215, 11, 140, 6, 148, 112, 52, 74, 67, 196,
+        83, 120, 8, 160, 99, 242, 205, 21, 164, 132, 197, 51, 244, 59, 67, 1, 215, 165, 11, 60,
+        100, 65, 128, 215, 171, 135, 129, 24, 199, 5, 117, 6, 192, 20, 215, 224,
+    ];
+    let codex_archived = env.home.join(".codex/archived_sessions");
+    fs::create_dir_all(&codex_archived).unwrap();
+    fs::write(
+        codex_archived.join("rollout-2026-10-12T10-00-00-codex-zst-1.jsonl.zst"),
+        ZST_ROLLOUT,
+    )
+    .unwrap();
+
+    // Seed a Gemini CLI session.
+    let gemini_chats = env.home.join(".gemini/tmp/shop-slug/chats");
+    fs::create_dir_all(&gemini_chats).unwrap();
+    fs::write(
+        env.home.join(".gemini/tmp/shop-slug/.project_root"),
+        "/tmp/shop\n",
+    )
+    .unwrap();
+    fs::write(
+        gemini_chats.join("session-2026-10-12T10-10-gem1.json"),
+        serde_json::to_string(&json!({
+            "sessionId": "gem-1",
+            "startTime": "2026-10-12T10:10:00Z",
+            "lastUpdated": "2026-10-12T10:15:00Z",
+            "summary": "Check billing bug",
+            "messages": [
+                {"type": "user", "timestamp": "2026-10-12T10:10:01Z", "content": "Why did billing fail?"},
+                {"type": "gemini", "timestamp": "2026-10-12T10:15:00Z", "content": "Zero amount check was inverted."}
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Seed a long Claude Code session to verify tail-first coding_session.
+    let claude_dir = env.home.join(".claude/projects/-tmp-shop");
+    fs::create_dir_all(&claude_dir).unwrap();
+    let mut long_lines = Vec::new();
+    for i in 0..24 {
+        let ts = format!("2026-10-12T10:20:{i:02}Z");
+        long_lines.push(json!({
+            "type": if i % 2 == 0 { "user" } else { "assistant" },
+            "cwd": "/tmp/shop",
+            "timestamp": ts,
+            "message": {"content": format!("msg-{i:02} {}", "z".repeat(3200))}
+        }));
+    }
+    write_lines(&claude_dir.join("long-session.jsonl"), &long_lines);
+
+    let mut sunday = McpClient::start(&env, "sunday", true);
+    let (_desktop, asked) = window_answering(
+        &env,
+        &[
+            ("Claude Code", "always"),
+            ("Codex", "always"),
+            ("Gemini CLI", "always"),
+        ],
+    );
+
+    let act = activity(&mut sunday, json!({"since": "2026-10-01"}));
+    assert!(act.contains("codex-zst-1"), "{act}");
+    assert!(act.contains("Fix checkout timeout"), "{act}");
+    assert!(act.contains("gem-1"), "{act}");
+    assert!(act.contains("Check billing bug"), "{act}");
+    assert_eq!(asked.lock().unwrap().len(), 3, "{asked:?}");
+
+    let (codex_full, err) = sunday.call(
+        "coding_session",
+        json!({"agent": "codex", "id": "codex-zst-1"}),
+        &mut no_questions,
+    );
+    assert!(!err, "{codex_full}");
+    assert!(
+        codex_full.contains("Increased timeout in src/app.rs."),
+        "{codex_full}"
+    );
+
+    let (gem_full, err) = sunday.call(
+        "coding_session",
+        json!({"agent": "gemini-cli", "id": "gem-1"}),
+        &mut no_questions,
+    );
+    assert!(!err, "{gem_full}");
+    assert!(
+        gem_full.contains("Zero amount check was inverted."),
+        "{gem_full}"
+    );
+
+    let (claude_tail, err) = sunday.call(
+        "coding_session",
+        json!({"agent": "claude-code", "id": "long-session"}),
+        &mut no_questions,
+    );
+    assert!(!err, "{claude_tail}");
+    assert!(
+        claude_tail.contains("earlier messages not shown"),
+        "{claude_tail}"
+    );
+    assert!(claude_tail.contains("msg-23"), "{claude_tail}");
+    assert!(!claude_tail.contains("msg-00"), "{claude_tail}");
+}
+
+#[test]
+fn sunday_uses_project_mcp_tools_and_daemon_ipc() {
+    let mut env = Env::new();
+    env.env("GEMINI_CLI_HOME", "");
+    env.env("CODEX_HOME", "");
+
+    let repo = env.home.join("demo-repo");
+    fs::create_dir_all(&repo).unwrap();
+    let run_git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}");
+    };
+    run_git(&["init", "-b", "main"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    run_git(&["config", "user.name", "Test"]);
+    fs::write(repo.join("README.md"), "# Demo\n").unwrap();
+    run_git(&["add", "README.md"]);
+    run_git(&["commit", "-m", "Add token validator"]);
+
+    let gem_chats = env.home.join(".gemini/tmp/demo/chats");
+    fs::create_dir_all(&gem_chats).unwrap();
+    fs::write(
+        env.home.join(".gemini/tmp/demo/.project_root"),
+        format!("{}\n", repo.display()),
+    )
+    .unwrap();
+    fs::write(
+        gem_chats.join("session-2026-10-12T11-00-gemproj.json"),
+        serde_json::to_string(&json!({
+            "sessionId": "gem-proj-1",
+            "startTime": "2026-10-12T11:00:00Z",
+            "lastUpdated": "2026-10-12T11:05:00Z",
+            "summary": "Harden token validator",
+            "messages": [
+                {"type": "user", "timestamp": "2026-10-12T11:00:05Z", "content": "Inspect signature check"},
+                {
+                    "type": "gemini",
+                    "timestamp": "2026-10-12T11:05:00Z",
+                    "content": "Verified constant-time compare in auth/verify.rs.",
+                    "toolCalls": [{"name": "read_file", "args": {"file_path": "auth/verify.rs"}, "status": "success"}]
+                }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut sunday = McpClient::start(&env, "sunday", true);
+    let (mut desktop, asked) = window_answering(&env, &[("Gemini CLI", "always")]);
+
+    // Daemon IPC: projects/add, projects/list, desk/add + desk/list + desk/remove.
+    let added = desktop.request("projects/add", json!({"path": repo.to_string_lossy()}));
+    assert_eq!(added["result"]["project"]["name"], "demo-repo", "{added}");
+    assert_eq!(added["result"]["project"]["pinned"], true, "{added}");
+
+    let listed = desktop.request("projects/list", json!({}));
+    assert_eq!(listed["result"]["projects"].as_array().unwrap().len(), 1);
+
+    let added_desk = desktop.request(
+        "desk/add",
+        json!({"kind": "text", "text": "trace line 42", "name": "trace.txt"}),
+    );
+    let desk_id = added_desk["result"]["id"].as_str().unwrap().to_string();
+    let desk_listed = desktop.request("desk/list", json!({}));
+    assert_eq!(desk_listed["result"]["items"][0]["id"], desk_id);
+    assert_eq!(
+        desk_listed["result"]["items"][0]["preview_text"],
+        "trace line 42"
+    );
+    let desk_rm = desktop.request("desk/remove", json!({"id": desk_id}));
+    assert_eq!(desk_rm["result"]["removed"], true);
+
+    // MCP: project_list, project_brief, project_search.
+    let (plist, err) = sunday.call("project_list", json!({}), &mut no_questions);
+    assert!(!err, "{plist}");
+    assert!(plist.contains("demo-repo"), "{plist}");
+
+    let (pbrief, err) = sunday.call(
+        "project_brief",
+        json!({"project": "demo-repo"}),
+        &mut no_questions,
+    );
+    assert!(!err, "{pbrief}");
+    assert!(pbrief.contains("Add token validator"), "{pbrief}");
+    assert!(pbrief.contains("gem-proj-1"), "{pbrief}");
+    assert_eq!(asked.lock().unwrap().len(), 1);
+
+    let (psearch, err) = sunday.call(
+        "project_search",
+        json!({"query": "constant-time", "project": "demo-repo"}),
+        &mut no_questions,
+    );
+    assert!(!err, "{psearch}");
+    assert!(psearch.contains("gem-proj-1"), "{psearch}");
+    assert!(psearch.contains("auth/verify.rs"), "{psearch}");
+}
+
+#[test]
+fn sunday_project_mcp_gates_unpermitted_repos_and_once_grants() {
+    let mut env = Env::new();
+    env.env("GEMINI_CLI_HOME", "");
+    env.env("CODEX_HOME", "");
+
+    let pinned_repo = env.home.join("pinned-repo");
+    let secret_repo = env.home.join("secret-repo");
+    fs::create_dir_all(&pinned_repo).unwrap();
+    fs::create_dir_all(&secret_repo).unwrap();
+
+    let claude_pinned = env.home.join(".claude/projects/-pinned");
+    fs::create_dir_all(&claude_pinned).unwrap();
+    fs::write(
+        claude_pinned.join("c-once.jsonl"),
+        [
+            json!({
+                "type": "user",
+                "cwd": pinned_repo.to_string_lossy(),
+                "timestamp": "2026-10-12T08:00:00Z",
+                "message": {"content": "OnceMarker investigate bug"}
+            }),
+            json!({
+                "type": "assistant",
+                "timestamp": "2026-10-12T08:01:00Z",
+                "message": {"content": [{"type": "text", "text": "OnceAnswer fixed bug"}]}
+            }),
+        ]
+        .iter()
+        .map(|v| v.to_string())
+        .collect::<Vec<_>>()
+        .join("\n"),
+    )
+    .unwrap();
+
+    let gem_secret = env.home.join(".gemini/tmp/secret/chats");
+    fs::create_dir_all(&gem_secret).unwrap();
+    fs::write(
+        env.home.join(".gemini/tmp/secret/.project_root"),
+        format!("{}\n", secret_repo.display()),
+    )
+    .unwrap();
+    fs::write(
+        gem_secret.join("session-2026-10-12T10-00-sec.json"),
+        serde_json::to_string(&json!({
+            "sessionId": "sec-1",
+            "startTime": "2026-10-12T10:00:00Z",
+            "lastUpdated": "2026-10-12T10:05:00Z",
+            "messages": [
+                {"type": "user", "content": "ConfidentialProjectToken"},
+                {"type": "gemini", "content": "Fixed secret token"}
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut sunday = McpClient::start(&env, "sunday", true);
+    let (mut desktop, asked) = window_answering(&env, &[("Claude Code", "once")]);
+
+    let added = desktop.request(
+        "projects/add",
+        json!({"path": pinned_repo.to_string_lossy()}),
+    );
+    assert_eq!(added["result"]["project"]["pinned"], true);
+
+    // Unpermitted secret-repo must NOT appear in project_list or resolve in project_brief.
+    let (plist, err) = sunday.call("project_list", json!({}), &mut no_questions);
+    assert!(!err, "{plist}");
+    assert!(plist.contains("pinned-repo"), "{plist}");
+    assert!(!plist.contains("secret-repo"), "{plist}");
+
+    let (secret_brief, is_err) = sunday.call(
+        "project_brief",
+        json!({"project": "secret-repo"}),
+        &mut no_questions,
+    );
+    assert!(
+        is_err,
+        "unpermitted unpinned repo must fail closed: {secret_brief}"
+    );
+    assert!(
+        asked.lock().unwrap().is_empty(),
+        "must not even prompt on unpermitted repo"
+    );
+
+    // Allow Claude Code "once" on pinned-repo -> brief includes it once, without persisting to sessions.db.
+    let (pbrief, err) = sunday.call(
+        "project_brief",
+        json!({"project": "pinned-repo"}),
+        &mut no_questions,
+    );
+    assert!(!err, "{pbrief}");
+    assert!(pbrief.contains("c-once"), "{pbrief}");
+    assert!(
+        pbrief.contains("Gemini CLI"),
+        "declined agent should be listed in skipped: {pbrief}"
+    );
+
+    let (psearch, err) = sunday.call(
+        "project_search",
+        json!({"query": "OnceMarker"}),
+        &mut no_questions,
+    );
+    assert!(!err, "{psearch}");
+    assert!(
+        !psearch.contains("c-once"),
+        "Allow once must NOT persist to sessions.db: {psearch}"
+    );
+}
+
+#[test]
+fn memory_wiki_installs_enables_disables_and_reenables_on_sunday_only() {
+    let env = Env::new();
+    env.install_hermes_by_hand();
+    env.set_hermes_version("1.0.0");
+    env.ok(&["sunday", "setup", "--fresh"]);
+    let before = env.snapshot_outside_sunday();
+
+    // Requires explicit confirmation without a terminal.
+    assert!(
+        !env.run(&["sunday", "memory", "wiki", "on"])
+            .status
+            .success()
+    );
+    assert!(!env.sunday_dir().join("plugins/memory-wiki").exists());
+
+    // Enforces minimum Hermes version cleanly (`0.21.6`).
+    env.set_hermes_version("0.21.5");
+    let too_old = env.run(&["sunday", "memory", "wiki", "on", "--yes"]);
+    assert!(!too_old.status.success());
+    let err = String::from_utf8_lossy(&too_old.stderr);
+    assert!(
+        err.contains("Memory Wiki needs Hermes 0.21.6 or later"),
+        "{err}"
+    );
+    env.set_hermes_version("1.0.0");
+
+    // First enable installs and enables `hermes-memory-wiki` into `plugins/memory-wiki`.
+    let out = env.ok(&["sunday", "memory", "wiki", "on", "--yes"]);
+    assert!(out.contains("/memory-wiki"), "{out}");
+    assert!(env.sunday_dir().join("plugins/memory-wiki").is_dir());
+    let status = env.json(&["sunday", "memory", "status", "--json"]);
+    assert_eq!(status["wiki"]["installed"], true);
+    assert_eq!(status["wiki"]["enabled"], true);
+    assert_eq!(
+        status["wiki"]["enable_commands"],
+        json!(["hermes -p sunday plugins enable memory-wiki"])
+    );
+    assert!(
+        env.ok(&["sunday", "memory"])
+            .contains("Memory Wiki: on (/memory-wiki in Sunday's dashboard")
+    );
+
+    // Disable keeps the plugin directory on disk and flips config safely.
+    let off = env.ok(&["sunday", "memory", "wiki", "off", "--yes"]);
+    assert!(off.contains("disabled"), "{off}");
+    assert!(env.sunday_dir().join("plugins/memory-wiki").is_dir());
+    let status = env.json(&["sunday", "memory", "status", "--json"]);
+    assert_eq!(status["wiki"]["installed"], true);
+    assert_eq!(status["wiki"]["enabled"], false);
+    assert!(
+        env.ok(&["sunday", "memory"])
+            .contains("Memory Wiki: installed, disabled")
+    );
+
+    // Re-enabling runs `plugins enable memory-wiki` rather than reinstalling over an existing dir.
+    let calls_before = env.hermes_calls().len();
+    env.ok(&["sunday", "memory", "wiki", "on", "--yes"]);
+    let new_calls = &env.hermes_calls()[calls_before..];
+    assert!(
+        new_calls.contains(&"-p sunday plugins enable memory-wiki".to_string()),
+        "{new_calls:?}"
+    );
+    assert!(
+        !new_calls
+            .iter()
+            .any(|c| c.contains("plugins install hermes-memory-wiki")),
+        "{new_calls:?}"
+    );
+    assert_eq!(
+        env.json(&["sunday", "memory", "status", "--json"])["wiki"]["enabled"],
+        true
+    );
+
+    // Every Hermes call stayed within Sunday's profile and left host Hermes untouched.
+    for call in env.hermes_calls() {
+        assert!(
+            call.starts_with("-p sunday ") || call == "--version" || call.starts_with("profile "),
+            "{call}"
+        );
+    }
+    assert_eq!(env.snapshot_outside_sunday(), before);
+
+    let wiki_audit: Vec<(String, String)> = env
+        .audit()
+        .into_iter()
+        .filter(|e| e["action"] == "memory_wiki")
+        .map(|e| {
+            (
+                e["target"].as_str().unwrap().to_string(),
+                e["outcome"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    assert!(
+        wiki_audit.contains(&("on".to_string(), "ok".to_string())),
+        "{wiki_audit:?}"
+    );
+    assert!(
+        wiki_audit.contains(&("off".to_string(), "ok".to_string())),
+        "{wiki_audit:?}"
+    );
+}
+
+#[test]
+fn t3_code_is_in_readable_agents_and_ungranted_agents_do_not_hang_digest() {
+    let t3 = FakeT3::start();
+    let mut env = Env::new();
+    let home = env.home.clone();
+    claude_sessions(&home);
+    env.env("CLAUDE_CONFIG_DIR", home.join(".claude").to_str().unwrap());
+    env.env("OPENAGORA_TICK_SECONDS", "1");
+    env.env("OPENAGORA_DIGEST_SECONDS", "1");
+    env.install_hermes_by_hand();
+    env.ok(&["sunday", "setup", "--fresh"]);
+    env.ok(&["sunday", "connect", "--yes"]);
+    connect_t3(&mut env, &t3);
+
+    // T3 Code is listed as a readable agent in memory status and granted by digest on.
+    let before_on = env.json(&["sunday", "memory", "status", "--json"]);
+    let before_agents: Vec<&str> = before_on["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["agent"].as_str().unwrap())
+        .collect();
+    assert!(before_agents.contains(&"t3code"), "{before_on}");
+    assert!(before_agents.contains(&"claude-code"), "{before_on}");
+
+    env.ok(&["sunday", "memory", "digest", "on", "--yes"]);
+    let after_on = env.json(&["sunday", "memory", "status", "--json"]);
+    assert_eq!(
+        after_on["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["agent"] == "t3code")
+            .unwrap()["always"],
+        true
+    );
+
+    // coding_session on T3 Code formats the project title ("openagora"), matching coding_activity.
+    let mut sunday = McpClient::start(&env, "sunday", true);
+    let (single, error) = sunday.call(
+        "coding_session",
+        json!({"agent": "t3code", "id": "thread-1"}),
+        &mut no_questions,
+    );
+    assert!(!error, "{single}");
+    assert!(
+        single.contains("in openagora") && !single.contains("in proj-1"),
+        "{single}"
+    );
+
+    // Clear earlier oneshots by pausing digest, revoking t3code so only claude-code
+    // is always-allowed, adding a fresh Claude prompt, and re-enabling digest via revoking.
+    env.ok(&["sunday", "memory", "digest", "off", "--yes"]);
+    env.ok(&["sessions", "revoke", "t3code"]);
+    env.ok(&["daemon", "stop"]);
+
+    let claude =
+        home.join(".claude/projects/-home-u-code-app/5f0c1d2e-aaaa-4bbb-8ccc-123456789abc.jsonl");
+    let mut text = fs::read_to_string(&claude).unwrap();
+    text.push_str(&format!(
+        "{}\n",
+        json!({"type": "user", "timestamp": iso_ago(0), "message": {"role": "user", "content": "Subset digest check"}})
+    ));
+    fs::write(&claude, text).unwrap();
+
+    // Grant Always to claude-code only and enable digest directly without re-granting t3code.
+    env.ok(&["sessions", "allow", "claude-code"]);
+    fs::write(env.data.join("memory.toml"), "digest = true\n").unwrap();
+    let _again = McpClient::start(&env, "sunday", true);
+    wait_for(
+        "subset digest to run without hanging on ungranted t3code",
+        || !oneshots(&env).is_empty(),
+    );
+    let prompt = oneshots(&env).last().unwrap()["prompt"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(prompt.contains("claude-code"), "{prompt}");
+    assert!(!prompt.contains("t3code"), "{prompt}");
+}
+
+#[test]
+fn digest_enforces_always_only_session_reading_even_when_agent_omitted() {
+    let t3 = FakeT3::start();
+    let mut env = Env::new();
+    let home = env.home.clone();
+    claude_sessions(&home);
+    codex_sessions(&home);
+    env.env("CLAUDE_CONFIG_DIR", home.join(".claude").to_str().unwrap());
+    env.env("CODEX_HOME", home.join(".codex").to_str().unwrap());
+    env.env("OPENAGORA_TICK_SECONDS", "1");
+    env.env("OPENAGORA_DIGEST_SECONDS", "1");
+    env.env("FAKE_DIGEST_MCP_PROBE", "1");
+    env.install_hermes_by_hand();
+    env.ok(&["sunday", "setup", "--fresh"]);
+    env.ok(&["sunday", "connect", "--yes"]);
+    connect_t3(&mut env, &t3);
+
+    // Claude Code is Always, Codex is Once (must NOT be consumed or prompted),
+    // and T3 Code has no session grant.
+    env.ok(&["sessions", "allow", "claude-code"]);
+    openagora::broker::grant(
+        &openagora::paths::Paths {
+            root: env.data.clone(),
+        },
+        openagora::broker::Grant {
+            client: "sunday".into(),
+            source: "sessions:codex".into(),
+            source_name: "Codex sessions".into(),
+            destination: "sunday".into(),
+            family: "sessions/*".into(),
+            scope: openagora::broker::Scope::Once,
+            granted_at: 1,
+        },
+    )
+    .unwrap();
+    fs::write(env.data.join("memory.toml"), "digest = true\n").unwrap();
+
+    // Start the daemon and attach a Desktop window that panics if the digest
+    // ever tries to ask interactively.
+    env.ok(&["daemon", "start", "--json"]);
+    let _desktop = Desktop::connect_with(
+        &env,
+        json!({"pid": 4242}),
+        Some(Box::new(|req| {
+            panic!("digest must not ask desktop window: {req}")
+        })),
+    );
+
+    // Tool calls are answered in any order: wait for every one of them.
+    let replies_path = env.sunday_dir().join(".fake-mcp-replies");
+    wait_for("digest probe replies to complete", || {
+        let replies = fs::read_to_string(&replies_path).unwrap_or_default();
+        ["\"id\":2", "\"id\":3", "\"id\":4"]
+            .iter()
+            .all(|id| replies.contains(id))
+    });
+
+    let replies: Vec<Value> = fs::read_to_string(&replies_path)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let by_id = |id: u64| {
+        replies.iter().find(|r| r["id"] == id).unwrap()["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+
+    // coding_activity({}) returned Claude Code's Always sessions and skipped Codex/T3 Code.
+    let activity_text = by_id(2);
+    assert!(
+        activity_text.contains("Fix the flaky parser test"),
+        "{activity_text}"
+    );
+    assert!(
+        activity_text.contains("memory digest only reads coding agents you always allow"),
+        "{activity_text}"
+    );
+    assert!(
+        !activity_text.contains("Add rate limiting") && !activity_text.contains("Fix the crash"),
+        "{activity_text}"
+    );
+
+    // coding_session on Once-granted Codex and ungranted T3 Code refused without asking.
+    let codex_text = by_id(3);
+    assert!(
+        codex_text.contains("memory digest only reads coding agents you always allow"),
+        "{codex_text}"
+    );
+    let t3_text = by_id(4);
+    assert!(
+        t3_text.contains("memory digest only reads coding agents you always allow"),
+        "{t3_text}"
+    );
+
+    // Codex's Once grant was NOT consumed by the headless digest.
+    let grants = env.json(&["grants", "list", "--json"]);
+    assert!(
+        grants
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|g| g["source"] == "sessions:codex" && g["scope"] == "once"),
+        "{grants}"
     );
 }

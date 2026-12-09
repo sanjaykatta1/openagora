@@ -14,8 +14,9 @@ metadata:
 # Handing work to a coding agent
 
 OpenAgora connects you to the user's coding agents. Each one is a destination
-with an id: `claude-code`, `codex`, `opencode`, `t3code`, and any other the user
-added. Before each of your replies, OpenAgora's note says which are ready.
+with an id: `claude-code`, `codex`, `gemini-cli`, `opencode`, `t3code`, and any
+other the user added. Before each of your replies, OpenAgora's note says which
+are ready.
 
 Your tools on the `openagora` MCP server (`mcp__openagora__<tool>` in Hermes):
 
@@ -36,11 +37,11 @@ the user first.
 1. Work out what "this" is: usually the screenshot the shortcut just put on the
    desk (see OpenAgora's note, or `desk_list`). Look at it first if it helps.
 2. Work out which agent. If the user didn't say, ask, or use `destinations`.
-3. For Claude Code, Codex, OpenCode and other MCP agents: `send_to` with a short
-   note on what to do. OpenAgora asks the user before anything is sent, unless
-   they always allow it. Then tell the user to ask that agent "what did Sunday
-   send me?". If OpenAgora says the agent isn't set up yet, tell the user to set
-   it up once in OpenAgora's Settings → Coding agents.
+3. For Claude Code, Codex, Gemini CLI, OpenCode and other MCP agents: `send_to`
+   with a short note on what to do. OpenAgora asks the user before anything is
+   sent, unless they always allow it. Then tell the user to ask that agent
+   "what did Sunday send me?". If OpenAgora says the agent isn't set up yet,
+   tell the user to set it up once in OpenAgora's Settings → Coding agents.
 4. For T3 Code: `start_task` with the user's request as the prompt, the desk
    items, and the project (ask if T3 Code has several and the user didn't say).
    Give the user the thread's link, written exactly as OpenAgora returns it.

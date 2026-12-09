@@ -226,6 +226,102 @@ fn opencode_2_is_set_up_in_its_global_config() {
 }
 
 #[test]
+fn gemini_cli_is_set_up_in_its_user_settings_with_its_own_command() {
+    let (env, calls_file) = with_agents(&["gemini"]);
+    let engine = env.data.join("bin/openagora");
+    // A Gemini CLI the user already uses: settings with a comment, and an MCP
+    // server of their own.
+    let settings = env.home.join(".gemini/settings.json");
+    fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    fs::write(
+        &settings,
+        "{\n  // mine\n  \"ui\": {\"theme\": \"GitHub\"},\n  \"mcpServers\": {\"mine\": {\"command\": \"mine-server\"}}\n}\n",
+    )
+    .unwrap();
+
+    let listed = env.json(&["agents", "list", "--json"]);
+    let gemini = agent(&listed, "gemini-cli");
+    assert_eq!(gemini["name"], "Gemini CLI");
+    assert_eq!(gemini["installed"], true);
+    assert_eq!(gemini["version"], "0.26.0");
+    assert_eq!(gemini["set_up"], false);
+    let add = format!(
+        "gemini mcp add --scope user openagora {} -- mcp --client gemini-cli",
+        engine.display()
+    );
+    assert_eq!(gemini["setup_command"], add.as_str());
+    assert_eq!(
+        gemini["remove_command"],
+        "gemini mcp remove --scope user openagora"
+    );
+
+    // With a yes, OpenAgora runs Gemini CLI's own command, for the user's
+    // settings, not the folder it happens to run in.
+    env.ok(&["agents", "setup", "gemini-cli", "--yes"]);
+    assert!(
+        calls(&calls_file).contains(&add),
+        "{:?}",
+        calls(&calls_file)
+    );
+    let listed = env.json(&["agents", "list", "--json"]);
+    assert_eq!(agent(&listed, "gemini-cli")["set_up"], true);
+    let written = fs::read_to_string(&settings).unwrap();
+    let written: Value = serde_json::from_str(
+        &written
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+    .unwrap();
+    assert_eq!(
+        written["mcpServers"]["openagora"],
+        serde_json::json!({"command": engine, "args": ["mcp", "--client", "gemini-cli"]})
+    );
+    assert_eq!(written["mcpServers"]["mine"]["command"], "mine-server");
+    assert_eq!(written["ui"]["theme"], "GitHub");
+    // Whether it's set up is read from that file: Gemini CLI's `mcp list`
+    // would start every server it has.
+    assert!(
+        !calls(&calls_file).iter().any(|c| c.contains("mcp list")),
+        "{:?}",
+        calls(&calls_file)
+    );
+
+    // Removing runs Gemini CLI's own command too, and keeps the user's server.
+    env.ok(&["agents", "remove", "gemini-cli", "--yes"]);
+    assert!(
+        calls(&calls_file).contains(&"gemini mcp remove --scope user openagora".to_string()),
+        "{:?}",
+        calls(&calls_file)
+    );
+    let listed = env.json(&["agents", "list", "--json"]);
+    assert_eq!(agent(&listed, "gemini-cli")["set_up"], false);
+    assert!(
+        fs::read_to_string(&settings)
+            .unwrap()
+            .contains("mine-server")
+    );
+    let actions: Vec<String> = env
+        .audit()
+        .iter()
+        .map(|e| {
+            format!(
+                "{}:{}",
+                e["action"].as_str().unwrap(),
+                e["target"].as_str().unwrap()
+            )
+        })
+        .collect();
+    for expected in ["agent_setup:gemini-cli", "agent_remove:gemini-cli"] {
+        assert!(
+            actions.iter().any(|a| a == expected),
+            "{expected}: {actions:?}"
+        );
+    }
+}
+
+#[test]
 fn agents_that_are_missing_or_unknown_are_said_so() {
     let (env, _) = with_agents(&[]);
     let listed = env.json(&["agents", "list", "--json"]);

@@ -68,6 +68,7 @@ pub fn client_name(id: &str) -> String {
         "sunday" => "Sunday".into(),
         "claude-code" => "Claude Code".into(),
         "codex" => "Codex".into(),
+        "gemini-cli" => "Gemini CLI".into(),
         "opencode" => "OpenCode".into(),
         "t3code" => "T3 Code".into(),
         other => other.into(),

@@ -1,8 +1,9 @@
-//! Coding agents OpenAgora didn't install (Claude Code, Codex, OpenCode, or
-//! any other MCP agent the user names), found on this computer and set up to
-//! use OpenAgora's MCP server through their own commands, only after the user
-//! agrees. Each is a destination for what Sunday hands over: it reads what
-//! Sunday sent it with its own `context_inbox` and `context_get` tools.
+//! Coding agents OpenAgora didn't install (Claude Code, Codex, Gemini CLI,
+//! OpenCode, or any other MCP agent the user names), found on this computer
+//! and set up to use OpenAgora's MCP server through their own commands, only
+//! after the user agrees. Each is a destination for what Sunday hands over: it
+//! reads what Sunday sent it with its own `context_inbox` and `context_get`
+//! tools.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -48,6 +49,13 @@ pub const AGENTS: &[Descriptor] = &[
         command: "codex",
         install_dirs: &[".npm-global/bin"],
         homepage: "https://developers.openai.com/codex",
+    },
+    Descriptor {
+        id: "gemini-cli",
+        name: "Gemini CLI",
+        command: "gemini",
+        install_dirs: &[".npm-global/bin"],
+        homepage: "https://github.com/google-gemini/gemini-cli",
     },
     Descriptor {
         id: "opencode",
@@ -151,6 +159,7 @@ pub fn server_command(engine: &Path, client: &str) -> Vec<String> {
 /// The agent's own command that adds OpenAgora's MCP server to its user-wide
 /// config, pointing at `engine` (the stable copy of OpenAgora's engine).
 pub fn add_args(found: &Found, engine: &Path) -> Vec<String> {
+    let mut server = server_command(engine, found.descriptor.id);
     let mut args: Vec<String> = match found.descriptor.id {
         // `claude mcp add --scope user --transport stdio <name> -- <command…>`
         "claude-code" => [
@@ -166,6 +175,16 @@ pub fn add_args(found: &Found, engine: &Path) -> Vec<String> {
         .to_vec(),
         // `codex mcp add <name> -- <command…>`
         "codex" => ["mcp", "add", SERVER_NAME].map(String::from).to_vec(),
+        // `gemini mcp add --scope user <name> <command> -- <args…>`: Gemini
+        // CLI writes the settings of the folder it runs in unless told
+        // `--scope user`, and takes the command itself before `--`.
+        "gemini-cli" => {
+            let mut args: Vec<String> = ["mcp", "add", "--scope", "user", SERVER_NAME]
+                .map(String::from)
+                .to_vec();
+            args.push(server.remove(0));
+            args
+        }
         // `opencode mcp add <name> [--global] -- <command…>`: OpenCode 1 always
         // writes its global config, 2 needs `--global`.
         _ => {
@@ -177,7 +196,7 @@ pub fn add_args(found: &Found, engine: &Path) -> Vec<String> {
         }
     };
     args.push("--".into());
-    args.extend(server_command(engine, found.descriptor.id));
+    args.extend(server);
     args
 }
 
@@ -191,6 +210,11 @@ pub fn remove_args(found: &Found) -> Option<Vec<String>> {
                 .to_vec(),
         ),
         "codex" => Some(["mcp", "remove", SERVER_NAME].map(String::from).to_vec()),
+        "gemini-cli" => Some(
+            ["mcp", "remove", "--scope", "user", SERVER_NAME]
+                .map(String::from)
+                .to_vec(),
+        ),
         _ => None,
     }
 }
@@ -219,7 +243,10 @@ pub fn display(command: &str, args: &[String]) -> String {
 }
 
 /// Whether the agent's config has OpenAgora's server, asked of the agent's own
-/// command (`mcp get`, or `mcp list` for OpenCode).
+/// command (`mcp get`, or `mcp list` for OpenCode). Gemini CLI's `mcp list`
+/// starts every server it has to test it, so for Gemini CLI this is read from
+/// the user settings file that `gemini mcp add --scope user` writes; OpenAgora
+/// only reads it.
 pub fn is_set_up(found: &Found) -> Result<bool> {
     let Some(exe) = &found.exe else {
         return Ok(false);
@@ -238,6 +265,7 @@ pub fn is_set_up(found: &Found) -> Result<bool> {
         "codex" => run(exe, &args(&["mcp", "get", SERVER_NAME, "--json"]))?
             .status
             .success(),
+        "gemini-cli" => gemini_settings(&paths::home()?)?["mcpServers"][SERVER_NAME].is_object(),
         _ => {
             let out = run(exe, &args(&["mcp", "list"]))?;
             out.status.success()
@@ -248,6 +276,67 @@ pub fn is_set_up(found: &Found) -> Result<bool> {
                 })
         }
     })
+}
+
+/// Gemini CLI's own folder: `.gemini` in the home folder, or in
+/// `GEMINI_CLI_HOME` when that is set, as Gemini CLI does.
+pub fn gemini_dir(home: &Path) -> PathBuf {
+    std::env::var_os("GEMINI_CLI_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.to_path_buf())
+        .join(".gemini")
+}
+
+/// Gemini CLI's user settings (`settings.json` in its folder), or null when
+/// it has none yet. Gemini CLI allows comments in the file.
+fn gemini_settings(home: &Path) -> Result<serde_json::Value> {
+    let file = gemini_dir(home).join("settings.json");
+    match std::fs::read_to_string(&file) {
+        Ok(text) => serde_json::from_str(&without_comments(&text))
+            .with_context(|| format!("reading {}", file.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(serde_json::Value::Null),
+        Err(e) => Err(e).with_context(|| format!("reading {}", file.display())),
+    }
+}
+
+/// JSON text without its `//` and `/* */` comments; strings are left as they
+/// are.
+fn without_comments(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    let mut in_string = false;
+    while let Some(c) = chars.next() {
+        if in_string {
+            out.push(c);
+            if c == '\\' {
+                out.extend(chars.next());
+            } else if c == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match (c, chars.peek().copied()) {
+            ('"', _) => {
+                in_string = true;
+                out.push(c);
+            }
+            ('/', Some('/')) => while chars.next_if(|&next| next != '\n').is_some() {},
+            ('/', Some('*')) => {
+                chars.next();
+                let mut last = ' ';
+                for next in chars.by_ref() {
+                    if last == '*' && next == '/' {
+                        break;
+                    }
+                    last = next;
+                }
+                out.push(' ');
+            }
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 fn run_checked(found: &Found, args: &[String]) -> Result<String> {
@@ -572,6 +661,16 @@ mod tests {
             "mcp add openagora -- /data/bin/openagora mcp --client codex"
         );
         assert_eq!(
+            add_args(&found("gemini-cli", "0.26.0"), engine).join(" "),
+            "mcp add --scope user openagora /data/bin/openagora -- mcp --client gemini-cli"
+        );
+        assert_eq!(
+            remove_args(&found("gemini-cli", "0.26.0"))
+                .unwrap()
+                .join(" "),
+            "mcp remove --scope user openagora"
+        );
+        assert_eq!(
             add_args(&found("opencode", "1.19.3"), engine).join(" "),
             "mcp add openagora -- /data/bin/openagora mcp --client opencode"
         );
@@ -591,5 +690,22 @@ mod tests {
             ),
             "claude mcp -- '/My Data/bin/openagora'"
         );
+    }
+
+    #[test]
+    fn reads_gemini_settings_with_comments() {
+        let text = r#"{
+  // my theme
+  "ui": {"theme": "GitHub"}, /* a block,
+  over lines */
+  "mcpServers": {"other": {"command": "x", "args": ["a // not a comment", "b /* nor this */", "c \" // \\"]}}
+}"#;
+        let settings: serde_json::Value = serde_json::from_str(&without_comments(text)).unwrap();
+        assert_eq!(settings["ui"]["theme"], "GitHub");
+        assert_eq!(
+            settings["mcpServers"]["other"]["args"],
+            serde_json::json!(["a // not a comment", "b /* nor this */", "c \" // \\"])
+        );
+        assert_eq!(without_comments("[1, /**/ 2] // end"), "[1,   2] ");
     }
 }

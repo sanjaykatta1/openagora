@@ -23,7 +23,7 @@ Your tools on the `openagora` MCP server (`mcp__openagora__<tool>` in Hermes):
 
 | Tool | Use it to |
 |---|---|
-| `coding_activity` | list the user's sessions in Claude Code, Codex, OpenCode and T3 Code since a time ("today", "yesterday", a date or a time): project, when, what they asked, the last answer |
+| `coding_activity` | list the user's sessions in Claude Code, Codex, Gemini CLI, OpenCode and T3 Code since a time ("today", "yesterday", a date or a time): project, when, what they asked, the last answer |
 | `coding_session` | read one session in full: every prompt and the agent's answers |
 
 OpenAgora asks the user, in its own window, before you read an agent's

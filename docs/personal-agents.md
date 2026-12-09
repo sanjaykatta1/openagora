@@ -258,11 +258,11 @@ removes.
 
 ## Sending your work to a coding agent
 
-Ask Sunday to **send this to Claude Code** (or Codex, or OpenCode), and it sends
-what you're working on, usually the screenshot your shortcut just put on the
-desk, with a note. In that coding agent, ask **"what did Sunday send me?"**: it
-reads its inbox through OpenAgora and sees the picture. Claude Code hears about
-it with your next prompt without being asked.
+Ask Sunday to **send this to Claude Code** (or Codex, Gemini CLI or OpenCode),
+and it sends what you're working on, usually the screenshot your shortcut just
+put on the desk, with a note. In that coding agent, ask **"what did Sunday send
+me?"**: it reads its inbox through OpenAgora and sees the picture. Claude Code
+hears about it with your next prompt without being asked.
 
 **Set each agent up once**, in **Settings → Coding agents** (or with `openagora
 agents setup <agent>`). OpenAgora shows you the exact command it will run, then
@@ -274,6 +274,8 @@ settings:
   `claude plugin install`, that tells Claude Code about new items with your next
   prompt.
 - Codex: `codex mcp add openagora -- …`.
+- Gemini CLI: `gemini mcp add --scope user openagora … -- …`, in your user
+  settings (`~/.gemini/settings.json`) rather than the folder it runs in.
 - OpenCode: `opencode mcp add openagora -- …` (`--global` for OpenCode 2).
 
 OpenAgora never edits an agent's settings files itself. Removing works the same
@@ -329,8 +331,8 @@ connection, handoff, task and read is in the audit log. Take back "always" in
 ## Sunday remembers what you did in your coding agents
 
 Ask Sunday **"what did I do in my coding sessions today?"** and it answers from
-your sessions in Claude Code, Codex, OpenCode and T3 Code: what you asked, in
-which project, and what each agent answered. Sunday reads them where each agent
+your sessions in Claude Code, Codex, Gemini CLI, OpenCode and T3 Code: what you
+asked, in which project, and what each agent answered. Sunday reads them where each agent
 keeps them, on this computer, and copies nothing. Ask about one session and it
 reads that session in full (your prompts and the agent's answers, not its tool
 calls).
@@ -426,11 +428,13 @@ and asking before an edit; popping apps out on macOS and Windows (window
 focus, HiDPI); opening at login on each OS.
 
 Phase 5 (memory): Rust tests write sessions the way Claude Code,
-Codex (both of its formats), OpenCode (1 and 2, in one SQLite file) and T3 Code
-(its MCP tools) keep them, and check test 11: the command line lists them all;
-Sunday is asked about per agent and reads only what was allowed (always, once,
-or not at all); prompts and final answers come back, never tool output,
-subagents, Codex's commentary or Claude Code's own notes; old sessions stay out;
+Codex (both of its formats), Gemini CLI, OpenCode (1 and 2, in one SQLite file)
+and T3 Code (its MCP tools) keep them, and check test 11: the command line lists
+them all; Sunday is asked about per agent and reads only what was allowed
+(always, once, or not at all); prompts and final answers come back, never tool
+output, subagents, Codex's commentary, Claude Code's own notes, or the files
+Gemini CLI's `@` read into a prompt; Gemini CLI's project folder is found from
+its hash; old sessions stay out;
 one session reads in full; nothing is read without the window unless always
 allowed; and the audit rows. For test 12, OpenAgora's part, against a stand-in
 Hermes: Holographic set up only after a yes and only on Hermes 0.21.5 or later,
@@ -440,14 +444,17 @@ up across a restart from where it stopped; Sunday's memory file untouched;
 every Hermes call for Sunday's profile and nothing outside it changed. A UI test
 covers Settings → Memory.
 
-Not tested automatically, and to be checked by hand: real Claude Code, Codex and
-OpenCode sessions on each OS (their formats change between versions); Sunday
+Not tested automatically, and to be checked by hand: real Claude Code, Codex,
+Gemini CLI and OpenCode sessions on each OS (their formats change between
+versions; Gemini CLI's reader follows Gemini CLI 0.26.0); Sunday
 answering "what did I do today?" from them; Holographic installing into a real
 Hermes and recalling a decision after a restart; a real digest turn saving
 facts.
 
 Phase 4 (coding agents): Rust tests run the engine against stand-ins for Claude
-Code, Codex and OpenCode (scripts that record every call) and for T3 Code's
+Code, Codex, Gemini CLI and OpenCode (scripts that record every call; Gemini
+CLI's keeps its servers in its settings file, comments and all, as Gemini CLI
+does) and for T3 Code's
 server (its OAuth, its MCP server and its uploads, as T3's source has them).
 They cover test 7: each agent set up only with its own command and only after a
 yes, and nothing else of the agent's touched; Sunday sending a screenshot after
@@ -468,7 +475,8 @@ the approval window with T3's own session, and the window writing the clipboard
 and opening only an installed app's own URL scheme.
 
 Not tested automatically, and to be checked by hand: the real Claude Code,
-Codex and OpenCode commands on each OS, each agent reading the picture (and
+Codex, Gemini CLI and OpenCode commands on each OS (Gemini CLI 0.26.0's `mcp
+add` and `mcp remove` were checked on macOS), each agent reading the picture (and
 Claude Code's hook running, in a trusted folder); T3 Code's real approval page
 with its paired session, and a real thread with the picture; the 30-day expiry;
 pasting a picture from the clipboard into another app on each OS.

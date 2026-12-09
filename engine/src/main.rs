@@ -137,8 +137,9 @@ enum Cmd {
         #[command(subcommand)]
         action: Option<GrantsCmd>,
     },
-    /// Coding agents on this computer (Claude Code, Codex, OpenCode, and any
-    /// other MCP agent you add) and whether each can read what Sunday sends it.
+    /// Coding agents on this computer (Claude Code, Codex, Gemini CLI,
+    /// OpenCode, and any other MCP agent you add) and whether each can read
+    /// what Sunday sends it.
     Agents {
         #[command(subcommand)]
         action: Option<AgentsCmd>,
@@ -154,8 +155,8 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Your sessions in your coding agents (Claude Code, Codex, OpenCode,
-    /// T3 Code), and which of them Sunday may read.
+    /// Your sessions in your coding agents (Claude Code, Codex, Gemini CLI,
+    /// OpenCode, T3 Code), and which of them Sunday may read.
     Sessions {
         #[command(subcommand)]
         action: Option<SessionsCmd>,
@@ -1299,7 +1300,11 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                 }
                 AgentsCmd::Setup { id, yes, no_hook } => {
                     let d = agents::descriptor(&id).ok_or_else(|| {
-                        anyhow::anyhow!("no coding agent {id:?} that OpenAgora can set up (claude-code, codex, opencode); for another one, see: openagora agents add --help")
+                        let known: Vec<&str> = agents::AGENTS.iter().map(|d| d.id).collect();
+                        anyhow::anyhow!(
+                            "no coding agent {id:?} that OpenAgora can set up ({}); for another one, see: openagora agents add --help",
+                            known.join(", ")
+                        )
                     })?;
                     let found = agents::find(d);
                     if found.exe.is_none() {

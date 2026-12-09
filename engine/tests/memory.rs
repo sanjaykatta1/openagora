@@ -1,8 +1,9 @@
 //! Sunday's memory across coding agents (acceptance test 11): "what did I do
 //! in my coding sessions today?" is answered from the agents' own records,
 //! read only when the user lets Sunday read them. The records are stand-ins
-//! written the way Claude Code, Codex (both of its formats), OpenCode (1 and
-//! 2, in one SQLite file) and T3 Code (its MCP tools) keep them.
+//! written the way Claude Code, Codex (both of its formats), Gemini CLI,
+//! OpenCode (1 and 2, in one SQLite file) and T3 Code (its MCP tools) keep
+//! them.
 #![cfg(unix)]
 
 mod common;
@@ -14,6 +15,7 @@ use std::time::{Duration, SystemTime};
 
 use common::fake_t3::{FakeT3, iso_ago};
 use common::{Desktop, Env, McpClient, Responder};
+use openagora::github::sha256_hex;
 use serde_json::{Value, json};
 
 const DAY: u64 = 86_400;
@@ -101,6 +103,97 @@ fn codex_sessions(home: &Path) {
             json!({"timestamp": iso_ago(10 * DAY), "type": "session_meta", "payload": {"id": "old-3333", "timestamp": iso_ago(10 * DAY), "cwd": "/home/u"}}),
             json!({"timestamp": iso_ago(10 * DAY), "type": "event_msg", "payload": {"type": "user_message", "message": "OLD CODEX SESSION"}}),
         ],
+    );
+    age(&old, 10 * DAY);
+}
+
+fn write_json(path: &Path, value: &Value) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, serde_json::to_vec_pretty(value).unwrap()).unwrap();
+}
+
+/// Gemini CLI's conversations, one JSON file each under a folder named for
+/// the project's hash: today's in a project, with what must be left out (the
+/// files an `@` read in, tool output, thoughts, Gemini CLI's own notes, and a
+/// subagent's chat in a file of its own), one in the home folder, and an old
+/// one.
+fn gemini_sessions(home: &Path) {
+    let tmp = home.join(".gemini/tmp");
+    let app = tmp.join(sha256_hex(b"/home/u/code/app")).join("chats");
+    write_json(
+        &app.join("session-2026-10-11T09-00-a1b2c3d4.json"),
+        &json!({
+            "sessionId": "a1b2c3d4-1111-4222-8333-444455556666",
+            "projectHash": sha256_hex(b"/home/u/code/app"),
+            "startTime": iso_ago(6000),
+            "lastUpdated": iso_ago(5000),
+            "summary": "Speed up the test suite",
+            "messages": [
+                {"id": "m1", "timestamp": iso_ago(6000), "type": "user", "content": "Why are the tests slow? @src/lib.rs\n--- Content from referenced files ---\nContent from @src/lib.rs:\nFILE CONTENT SHOULD NOT SHOW\n--- End of content ---"},
+                {"id": "m2", "timestamp": iso_ago(5990), "type": "info", "content": "INFO SHOULD NOT SHOW"},
+                {"id": "m3", "timestamp": iso_ago(5900), "type": "gemini", "content": "", "model": "gemini-2.5-pro",
+                 "thoughts": [{"subject": "Looking", "description": "THOUGHT SHOULD NOT SHOW", "timestamp": iso_ago(5900)}],
+                 "toolCalls": [{"id": "t1", "name": "read_file", "args": {"file_path": "/home/u/code/app/src/lib.rs"}, "status": "success", "timestamp": iso_ago(5900),
+                                "result": [{"functionResponse": {"id": "t1", "name": "read_file", "response": {"output": "TOOL OUTPUT SHOULD NOT SHOW"}}}]}]},
+                {"id": "m4", "timestamp": iso_ago(5800), "type": "gemini", "content": "The fixtures are rebuilt for every test.", "model": "gemini-2.5-pro"},
+                {"id": "m5", "timestamp": iso_ago(5700), "type": "user", "content": "We decided to share the fixtures"},
+                {"id": "m6", "timestamp": iso_ago(5600), "type": "gemini", "model": "gemini-2.5-pro",
+                 "content": [{"text": "Shared them: "}, {"text": "THOUGHT PART SHOULD NOT SHOW", "thought": true}, {"text": "the suite takes 40 s now."}]},
+            ],
+        }),
+    );
+    // A subagent's chat: its own file, with the session's id, changed later.
+    write_json(
+        &app.join("session-2026-10-11T09-05-a1b2c3d4.json"),
+        &json!({
+            "sessionId": "a1b2c3d4-1111-4222-8333-444455556666",
+            "projectHash": sha256_hex(b"/home/u/code/app"),
+            "startTime": iso_ago(5850),
+            "lastUpdated": iso_ago(4000),
+            "messages": [
+                {"id": "s1", "timestamp": iso_ago(5850), "type": "user", "content": "SUBAGENT SHOULD NOT SHOW"},
+                {"id": "s2", "timestamp": iso_ago(4000), "type": "gemini", "content": "SUBAGENT ANSWER",
+                 "toolCalls": [{"id": "s3", "name": "complete_task", "args": {"report": "x"}, "status": "success", "timestamp": iso_ago(4000)}]},
+            ],
+        }),
+    );
+    let home_hash = sha256_hex(home.to_str().unwrap().as_bytes());
+    write_json(
+        &tmp.join(&home_hash)
+            .join("chats/session-2026-10-11T10-00-b2c3d4e5.json"),
+        &json!({
+            "sessionId": "b2c3d4e5-1111-4222-8333-444455556666",
+            "projectHash": home_hash,
+            "startTime": iso_ago(3000),
+            "lastUpdated": iso_ago(2900),
+            "messages": [
+                {"id": "h1", "timestamp": iso_ago(3000), "type": "user", "content": "What is in my Downloads folder?"},
+                {"id": "h2", "timestamp": iso_ago(2900), "type": "gemini", "content": "Mostly installers."},
+            ],
+        }),
+    );
+    // Only Gemini CLI's own notes: not a conversation.
+    write_json(
+        &tmp.join(&home_hash)
+            .join("chats/session-2026-10-11T10-30-c3d4e5f6.json"),
+        &json!({
+            "sessionId": "c3d4e5f6-1111-4222-8333-444455556666",
+            "projectHash": home_hash,
+            "startTime": iso_ago(2000),
+            "lastUpdated": iso_ago(2000),
+            "messages": [{"id": "n1", "timestamp": iso_ago(2000), "type": "error", "content": "NOTES ONLY"}],
+        }),
+    );
+    let old = app.join("session-2026-10-01T09-00-0ld00000.json");
+    write_json(
+        &old,
+        &json!({
+            "sessionId": "0ld00000-1111-4222-8333-444455556666",
+            "projectHash": sha256_hex(b"/home/u/code/app"),
+            "startTime": iso_ago(10 * DAY),
+            "lastUpdated": iso_ago(10 * DAY),
+            "messages": [{"id": "o1", "timestamp": iso_ago(10 * DAY), "type": "user", "content": "OLD GEMINI SESSION"}],
+        }),
     );
     age(&old, 10 * DAY);
 }
@@ -580,6 +673,122 @@ fn sunday_answers_what_the_user_did_in_their_coding_sessions() {
     );
     assert!(
         read.iter().any(|r| r.starts_with("claude-code:5f0c1d2e")),
+        "{read:?}"
+    );
+}
+
+#[test]
+fn sunday_reads_gemini_cli_sessions() {
+    let mut env = Env::new();
+    let home = env.home.clone();
+    gemini_sessions(&home);
+    env.env("GEMINI_CLI_HOME", home.to_str().unwrap());
+    let since = iso_ago(3 * 3600);
+
+    // The command line lists one session per conversation: never the
+    // subagent's chat, the notes-only file or the old one.
+    let listed = env.json(&[
+        "sessions",
+        "list",
+        "--since",
+        &since,
+        "--agent",
+        "gemini-cli",
+        "--json",
+    ]);
+    let rows: Vec<(&str, Value, Value)> = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| {
+            (
+                s["id"].as_str().unwrap(),
+                s["project"].clone(),
+                s["title"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            (
+                "b2c3d4e5-1111-4222-8333-444455556666",
+                json!(home.to_str().unwrap()),
+                Value::Null
+            ),
+            (
+                "a1b2c3d4-1111-4222-8333-444455556666",
+                json!("/home/u/code/app"),
+                json!("Speed up the test suite")
+            ),
+        ]
+    );
+
+    // Sunday reads them once the user always allows it.
+    env.ok(&["sessions", "allow", "gemini-cli"]);
+    let mut sunday = McpClient::start(&env, "sunday", true);
+    let text = activity(&mut sunday, json!({"since": since, "agent": "gemini-cli"}));
+    for expected in [
+        "Gemini CLI, session a1b2c3d4-1111-4222-8333-444455556666: \u{201c}Speed up the test suite\u{201d} in /home/u/code/app",
+        "\u{201c}Why are the tests slow? @src/lib.rs\u{201d}",
+        "We decided to share the fixtures",
+        "Last answer: \u{201c}Shared them: the suite takes 40 s now.\u{201d}",
+        "Mostly installers.",
+    ] {
+        assert!(text.contains(expected), "{expected}: {text}");
+    }
+    for hidden in [
+        "FILE CONTENT",
+        "Content from referenced files",
+        "INFO",
+        "THOUGHT",
+        "TOOL OUTPUT",
+        "SUBAGENT",
+        "NOTES ONLY",
+        "OLD",
+    ] {
+        assert!(!text.contains(hidden), "{hidden}: {text}");
+    }
+
+    // One session in full, by the id Gemini CLI resumes it with.
+    let (full, error) = sunday.call(
+        "coding_session",
+        json!({"agent": "gemini-cli", "id": "a1b2c3d4-1111-4222-8333-444455556666"}),
+        &mut no_questions,
+    );
+    assert!(!error, "{full}");
+    for expected in [
+        "User: Why are the tests slow? @src/lib.rs\n",
+        "Gemini CLI: The fixtures are rebuilt for every test.\n",
+        "User: We decided to share the fixtures",
+        "Gemini CLI: Shared them: the suite takes 40 s now.",
+    ] {
+        assert!(full.contains(expected), "{expected}: {full}");
+    }
+    assert!(
+        !full.contains("SUBAGENT") && !full.contains("TOOL OUTPUT"),
+        "{full}"
+    );
+    let (missing, error) = sunday.call(
+        "coding_session",
+        json!({"agent": "gemini-cli", "id": "a1b2c3d4-0000-4000-8000-000000000000"}),
+        &mut no_questions,
+    );
+    assert!(error && missing.contains("no session"), "{missing}");
+    let read: Vec<String> = env
+        .audit()
+        .iter()
+        .filter(|e| e["action"] == "sessions_read")
+        .map(|e| {
+            format!(
+                "{} {}",
+                e["target"].as_str().unwrap(),
+                e["outcome"].as_str().unwrap()
+            )
+        })
+        .collect();
+    assert!(
+        read.contains(&"gemini-cli 2 sessions".to_string()),
         "{read:?}"
     );
 }

@@ -51,7 +51,7 @@ Principles that hold everywhere:
           │ MCP + per-reply hook          │ MCP (pull) / adapters (push)
           ▼                               ▼
    Sunday (Hermes profile "sunday")   Coding agents: T3 Code, Claude Code,
-   dashboard · memory · channels      Codex, OpenCode, …
+   dashboard · memory · channels      Codex, Gemini CLI, OpenCode, …
 ```
 
 | Part | Language | Job |
@@ -375,18 +375,23 @@ interface (`engine/src/destinations.rs`):
 `result(task)`. T3 Code is only the first adapter.
 
 - **Registry.** Destinations are the coding agents OpenAgora knows how to set up
-  (Claude Code, Codex, OpenCode: found on PATH and where their installers put
-  their commands, `engine/src/agents.rs`), any other MCP agent the user adds
+  (Claude Code, Codex, Gemini CLI, OpenCode: found on PATH and where their
+  installers put their commands, `engine/src/agents.rs`), any other MCP agent the user adds
   (`openagora agents add <id>`), and installed catalog apps with a
   `[destination]`.
 - **Pull, for every MCP agent.** OpenAgora's MCP server is added to the agent's
   own configuration with the agent's own command, only after the user agrees
   (the command is shown first): `claude mcp add --scope user --transport stdio
   openagora -- <engine> mcp --client claude-code`, `codex mcp add openagora --
-  …`, `opencode mcp add openagora [--global] -- …` (OpenCode 2 writes a
-  project's config without `--global`). Removing uses `claude mcp remove` and
-  `codex mcp remove`; OpenCode has no such command, so OpenAgora says how
-  instead of editing its file. The engine points them at its stable copy. A
+  …`, `gemini mcp add --scope user openagora <engine> -- mcp --client
+  gemini-cli` (Gemini CLI writes the settings of the folder it runs in without
+  `--scope user`), `opencode mcp add openagora [--global] -- …` (OpenCode 2
+  writes a project's config without `--global`). Removing uses `claude mcp
+  remove`, `codex mcp remove` and `gemini mcp remove --scope user`; OpenCode has
+  no such command, so OpenAgora says how instead of editing its file. Whether
+  Gemini CLI is set up is read from its user settings
+  (`~/.gemini/settings.json`, comments allowed), because `gemini mcp list`
+  starts every server it has to test it; OpenAgora never writes that file. The engine points them at its stable copy. A
   coding agent connects as its own MCP client and gets three tools:
   `context_inbox` (what Sunday sent it, with Sunday's note), `context_get`
   (pictures as image content, text as text, other files as embedded resources;
@@ -401,7 +406,7 @@ interface (`engine/src/destinations.rs`):
   context --hook --client claude-code --format claude-code`, which tells Claude
   Code about new items with the user's next prompt, once. Codex's hooks need the
   user's trust in its own interface and OpenCode's are JavaScript plugins, so
-  there the user asks "what did Sunday send me?".
+  there (and in Gemini CLI, for now) the user asks "what did Sunday send me?".
 - **Push, T3 Code first** (`engine/src/t3.rs`). The engine is T3's OAuth client,
   so T3's own approval page shows OpenAgora: discovery (RFC 8414), registration
   (RFC 7591), authorization code with PKCE (S256) and a loopback redirect to the
@@ -494,6 +499,16 @@ Three layers, as the issue lays out; Hermes holds the memory itself.
     from `session_index.jsonl`. Files Codex compresses after a week are
     skipped. Codex's supported reader, `codex app-server`, isn't used: it can
     migrate Codex's databases when it starts.
+  - **Gemini CLI:** `~/.gemini/tmp/<project hash>/chats/session-*.json`
+    (`GEMINI_CLI_HOME` moves `~`), one JSON file per conversation: messages of
+    type `user` (without the files an `@` read into the prompt) and `gemini`;
+    tool calls, thoughts and Gemini CLI's notes are skipped. A subagent's chat
+    is a file of its own with its session's id, so, as in Gemini CLI's own
+    session list, one file stands for each session: the one changed last that
+    isn't a subagent's (one that called `complete_task`). Files name the project
+    only by its hash (SHA-256 of its path), so the folder is found by hashing
+    the folders the session's tool calls worked in (and the folders above them)
+    and the home folder; otherwise it isn't named.
   - **OpenCode:** its SQLite database (`$XDG_DATA_HOME/opencode/opencode.db`,
     else `~/.local/share/opencode`, on every OS; `OPENCODE_DB`), opened read
     only. OpenCode 1's tables (`session`, `message`, `part`) and OpenCode 2's
@@ -597,11 +612,11 @@ working. The engine enforces all of it (§4); the `openagora-desk` skill teaches
 Sunday the tools.
 
 **Built (phase 4).** "Send this to my coding agent": Sunday sends what the user
-is working on to Claude Code, Codex, OpenCode or any other MCP agent, which
-reads it with its own tools (the user asks it "what did Sunday send me?";
-Claude Code hears about it with the next prompt). Sunday starts T3 Code threads
-with the items attached and reports the result. Each agent is set up once, from
-Settings → Coding agents, with its own command (§4).
+is working on to Claude Code, Codex, Gemini CLI, OpenCode or any other MCP
+agent, which reads it with its own tools (the user asks it "what did Sunday
+send me?"; Claude Code hears about it with the next prompt). Sunday starts T3
+Code threads with the items attached and reports the result. Each agent is set
+up once, from Settings → Coding agents, with its own command (§4).
 
 **Built (phase 5).** Sunday answers "what did I do in my coding sessions
 today?" from the agents' own records, remembers decisions in Hermes's memory

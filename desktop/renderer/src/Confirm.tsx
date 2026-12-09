@@ -9,6 +9,7 @@ const CLIENT_NAMES: Record<string, string> = {
   sunday: "Sunday",
   "claude-code": "Claude Code",
   codex: "Codex",
+  "gemini-cli": "Gemini CLI",
   opencode: "OpenCode",
   t3code: "T3 Code",
 };

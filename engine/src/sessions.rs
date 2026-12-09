@@ -308,8 +308,15 @@ impl Gateway {
     /// always allow it).
     fn may_read_sessions(&self, client: &Client, reader: &dyn Reader) -> Result<(), String> {
         let source = source_key(reader.agent());
+        let non_interactive = self.is_digest() || client.is_digest();
         match broker::allowed(&self.paths, &client.id, &source, SUNDAY, FAMILY) {
             Ok(Some(Scope::Always)) => return Ok(()),
+            _ if non_interactive => {
+                return Err(format!(
+                    "OpenAgora's memory digest only reads coding agents you always allow; {} sessions were skipped.",
+                    reader.name()
+                ));
+            }
             Ok(Some(Scope::Once))
                 if broker::use_once(&self.paths, &client.id, &source, SUNDAY, FAMILY)
                     .unwrap_or(false) =>

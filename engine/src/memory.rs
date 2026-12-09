@@ -377,7 +377,10 @@ impl crate::gateway::Gateway {
                 agents.join(", ")
             )
         };
-        let ran = hermes.oneshot(&prompt, DIGEST_SKILL, DIGEST_TOOLSETS);
+        let ran = {
+            let _digest = self.enter_digest();
+            hermes.oneshot(&prompt, DIGEST_SKILL, DIGEST_TOOLSETS)
+        };
         let answered = match &ran {
             Ok(answer) => {
                 let line = answer

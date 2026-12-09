@@ -574,7 +574,10 @@ impl Gateway {
         if title.is_none() && matches!(target, Target::Window(_)) {
             return Err(Refusal::NoTitle);
         }
-        if let Some(rule) = target.never(&self.paths, title.as_deref()).map_err(failed)? {
+        if let Some(rule) = target
+            .never(&self.paths, title.as_deref())
+            .map_err(failed)?
+        {
             return Err(Refusal::Never(rule));
         }
         self.keep_picture(&reply, target.app(), Some(target.key()), title, client)
@@ -650,7 +653,10 @@ impl Gateway {
         if title.is_none() && matches!(target, Target::Window(_)) {
             return Err(Refusal::NoTitle);
         }
-        if let Some(rule) = target.never(&self.paths, title.as_deref()).map_err(failed)? {
+        if let Some(rule) = target
+            .never(&self.paths, title.as_deref())
+            .map_err(failed)?
+        {
             return Err(Refusal::Never(rule));
         }
         if text.trim().is_empty() {

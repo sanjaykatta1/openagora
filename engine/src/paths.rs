@@ -120,13 +120,21 @@ pub fn install_stable_exe(paths: &Paths) -> Result<PathBuf> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&fresh, std::fs::Permissions::from_mode(0o755))?;
+        if let Err(e) = std::fs::set_permissions(&fresh, std::fs::Permissions::from_mode(0o755)) {
+            let _ = std::fs::remove_file(&fresh);
+            return Err(e.into());
+        }
     }
     if std::fs::rename(&fresh, &target).is_err() {
         // Windows can't replace an executable that is running, but it can
         // rename it out of the way.
-        let aside = target.with_extension(format!("old-{}", crate::state::now()));
-        if let Err(e) = std::fs::rename(&target, &aside).and_then(|_| std::fs::rename(&fresh, &target)) {
+        let aside = crate::state::unique_tmp(&target, "old-bak");
+        if let Err(e) = std::fs::rename(&target, &aside) {
+            let _ = std::fs::remove_file(&fresh);
+            return Err(e.into());
+        }
+        if let Err(e) = std::fs::rename(&fresh, &target) {
+            let _ = std::fs::rename(&aside, &target);
             let _ = std::fs::remove_file(&fresh);
             return Err(e.into());
         }

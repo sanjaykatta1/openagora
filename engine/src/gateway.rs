@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -38,6 +39,8 @@ pub struct Gateway {
     pub(crate) app_tools: Mutex<BTreeMap<String, (std::time::Instant, Vec<Value>)>>,
     /// Background mode's last capture (`history.rs`).
     pub(crate) background: Mutex<crate::history::Background>,
+    /// Non-zero while a headless memory digest turn is running.
+    digest_active: AtomicUsize,
 }
 
 /// How a confirmation went.
@@ -86,7 +89,17 @@ impl Gateway {
             called: Mutex::new(None),
             app_tools: Mutex::new(BTreeMap::new()),
             background: Mutex::new(crate::history::Background::default()),
+            digest_active: AtomicUsize::new(0),
         }
+    }
+
+    pub(crate) fn enter_digest(&self) -> DigestGuard<'_> {
+        self.digest_active.fetch_add(1, Ordering::SeqCst);
+        DigestGuard(&self.digest_active)
+    }
+
+    pub(crate) fn is_digest(&self) -> bool {
+        self.digest_active.load(Ordering::SeqCst) > 0
     }
 
     /// OpenAgora's window connected: it can show confirmations, open apps and
@@ -742,6 +755,14 @@ impl Drop for BusyGuard<'_> {
     fn drop(&mut self) {
         let mut set = self.busy.lock().unwrap_or_else(|e| e.into_inner());
         set.remove(&self.id);
+    }
+}
+
+pub(crate) struct DigestGuard<'a>(&'a AtomicUsize);
+
+impl Drop for DigestGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 

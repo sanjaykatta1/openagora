@@ -38,7 +38,15 @@ pub fn request(
     body: Option<&[u8]>,
     timeout: Duration,
 ) -> Result<Response> {
-    request_with_limit(method, port, path, headers, body, timeout, MAX_RESPONSE_BYTES)
+    request_with_limit(
+        method,
+        port,
+        path,
+        headers,
+        body,
+        timeout,
+        MAX_RESPONSE_BYTES,
+    )
 }
 
 fn request_with_limit(
@@ -138,9 +146,7 @@ fn response_complete(method: &str, raw: &[u8], split: usize, max_bytes: usize) -
         if let Some((k, v)) = line.split_once(':') {
             let k = k.trim();
             let v = v.trim();
-            if k.eq_ignore_ascii_case("Transfer-Encoding")
-                && v.to_ascii_lowercase().contains("chunked")
-            {
+            if k.eq_ignore_ascii_case("Transfer-Encoding") && is_chunked(v) {
                 chunked = true;
             } else if k.eq_ignore_ascii_case("Content-Length") {
                 if let Ok(len) = v.parse::<usize>() {
@@ -151,9 +157,9 @@ fn response_complete(method: &str, raw: &[u8], split: usize, max_bytes: usize) -
     }
     let rest = &raw[split + 4..];
     if chunked {
-        chunked_complete(rest)
+        chunked_complete(rest, max_bytes)
     } else if let Some(length) = content_length {
-        if split + 4 + length > max_bytes {
+        if length > max_bytes.saturating_sub(split + 4) {
             bail!("HTTP response exceeds {max_bytes} bytes");
         }
         Ok(rest.len() >= length)
@@ -162,22 +168,38 @@ fn response_complete(method: &str, raw: &[u8], split: usize, max_bytes: usize) -
     }
 }
 
-fn chunked_complete(mut data: &[u8]) -> Result<bool> {
+fn is_chunked(value: &str) -> bool {
+    value
+        .split(',')
+        .any(|part| part.trim().eq_ignore_ascii_case("chunked"))
+}
+
+fn parse_chunk_size(header: &[u8]) -> Result<usize> {
+    let size_text = String::from_utf8_lossy(header);
+    usize::from_str_radix(size_text.split(';').next().unwrap_or("").trim(), 16)
+        .context("bad chunk size")
+}
+
+fn chunked_complete(mut data: &[u8], max_bytes: usize) -> Result<bool> {
     loop {
         let Some(line_end) = data.windows(2).position(|w| w == b"\r\n") else {
             return Ok(false);
         };
-        let size_text = String::from_utf8_lossy(&data[..line_end]);
-        let size = usize::from_str_radix(size_text.split(';').next().unwrap_or("").trim(), 16)
-            .context("bad chunk size")?;
+        let size = parse_chunk_size(&data[..line_end])?;
         data = &data[line_end + 2..];
         if size == 0 {
             return Ok(data.starts_with(b"\r\n") || data.windows(4).any(|w| w == b"\r\n\r\n"));
         }
-        if data.len() < size + 2 {
+        if size > max_bytes {
+            bail!("HTTP chunk size exceeds {max_bytes} bytes");
+        }
+        let Some(next) = size.checked_add(2) else {
+            bail!("HTTP chunk size overflows");
+        };
+        if data.len() < next {
             return Ok(false);
         }
-        data = &data[size + 2..];
+        data = &data[next..];
     }
 }
 
@@ -217,10 +239,7 @@ fn parse(raw: &[u8]) -> Result<Response> {
         body: Vec::new(),
     };
     let rest = &raw[split + 4..];
-    response.body = if response
-        .header("Transfer-Encoding")
-        .is_some_and(|v| v.eq_ignore_ascii_case("chunked"))
-    {
+    response.body = if response.header("Transfer-Encoding").is_some_and(is_chunked) {
         dechunk(rest)?
     } else if let Some(length) = response
         .header("Content-Length")
@@ -240,9 +259,7 @@ fn dechunk(mut data: &[u8]) -> Result<Vec<u8>> {
             .windows(2)
             .position(|w| w == b"\r\n")
             .context("bad chunked body")?;
-        let size_text = String::from_utf8_lossy(&data[..line_end]);
-        let size = usize::from_str_radix(size_text.split(';').next().unwrap_or("").trim(), 16)
-            .context("bad chunk size")?;
+        let size = parse_chunk_size(&data[..line_end])?;
         data = &data[line_end + 2..];
         if size == 0 {
             return Ok(out);
@@ -251,7 +268,10 @@ fn dechunk(mut data: &[u8]) -> Result<Vec<u8>> {
             bail!("truncated chunked body");
         }
         out.extend_from_slice(&data[..size]);
-        data = data.get(size + 2..).unwrap_or_default();
+        data = size
+            .checked_add(2)
+            .and_then(|n| data.get(n..))
+            .unwrap_or_default();
     }
 }
 
@@ -304,7 +324,9 @@ mod tests {
         let (port2, h2) = serve(|mut s| {
             let mut req = [0u8; 256];
             let _ = s.read(&mut req);
-            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n");
+            let _ = s.write_all(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n",
+            );
             std::thread::sleep(Duration::from_secs(2));
         });
         let started = Instant::now();
@@ -340,5 +362,40 @@ mod tests {
             .unwrap_err();
         assert!(format!("{err:#}").contains("exceeded 512 bytes"), "{err:#}");
         drop(h4);
+
+        // 5. Huge Content-Length header does not overflow usize addition.
+        let (port5, h5) = serve(|mut s| {
+            let mut req = [0u8; 256];
+            let _ = s.read(&mut req);
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 18446744073709551615\r\n\r\n");
+        });
+        let err = request("GET", port5, "/", &[], None, Duration::from_secs(1)).unwrap_err();
+        assert!(format!("{err:#}").contains("exceeds"), "{err:#}");
+        drop(h5);
+
+        // 6. Huge chunk size header does not overflow size + 2.
+        let (port6, h6) = serve(|mut s| {
+            let mut req = [0u8; 256];
+            let _ = s.read(&mut req);
+            let _ = s.write_all(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\nffffffffffffffff\r\n",
+            );
+        });
+        let err = request("GET", port6, "/", &[], None, Duration::from_secs(1)).unwrap_err();
+        assert!(format!("{err:#}").contains("chunk size exceeds"), "{err:#}");
+        drop(h6);
+
+        // 7. Comma-separated Transfer-Encoding: gzip, chunked frames and dechunks cleanly.
+        let (port7, h7) = serve(|mut s| {
+            let mut req = [0u8; 256];
+            let _ = s.read(&mut req);
+            let _ = s.write_all(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n",
+            );
+            std::thread::sleep(Duration::from_secs(2));
+        });
+        let res = request("GET", port7, "/", &[], None, Duration::from_secs(2)).unwrap();
+        assert_eq!(res.body, b"ok");
+        drop(h7);
     }
 }

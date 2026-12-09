@@ -1031,14 +1031,12 @@ fn start_task_enforces_never_capture_rules_even_with_always_grant() {
 
     // Capture two screenshots from Firefox, and add a 1Password desk item.
     let shot1 = desk_id(
-        sunday
-            .call_raw("capture_window", json!({}), &mut no_questions)["content"][0]["text"]
+        sunday.call_raw("capture_window", json!({}), &mut no_questions)["content"][0]["text"]
             .as_str()
             .unwrap(),
     );
     let shot2 = desk_id(
-        sunday
-            .call_raw("capture_window", json!({}), &mut no_questions)["content"][0]["text"]
+        sunday.call_raw("capture_window", json!({}), &mut no_questions)["content"][0]["text"]
             .as_str()
             .unwrap(),
     );

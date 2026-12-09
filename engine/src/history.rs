@@ -570,8 +570,7 @@ impl Gateway {
         // "once", and never looks at a never-listed app.
         let can_image =
             self.verdict_for(SUNDAY, &target, IMAGES)? == Verdict::Allowed(Scope::Always);
-        let can_text =
-            self.verdict_for(SUNDAY, &target, TEXT)? == Verdict::Allowed(Scope::Always);
+        let can_text = self.verdict_for(SUNDAY, &target, TEXT)? == Verdict::Allowed(Scope::Always);
         if !can_image && !can_text {
             return Ok(());
         }
@@ -933,8 +932,20 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(still_allowed(&paths, "openagora:notes", "Notes", "Notes", false));
-        assert!(!still_allowed(&paths, "openagora:notes", "Notes", "Notes", true));
+        assert!(still_allowed(
+            &paths,
+            "openagora:notes",
+            "Notes",
+            "Notes",
+            false
+        ));
+        assert!(!still_allowed(
+            &paths,
+            "openagora:notes",
+            "Notes",
+            "Notes",
+            true
+        ));
 
         // Adding bare tab id "notes" to never list blocks both image and text for openagora:notes.
         broker::add_rule(
@@ -946,7 +957,19 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(!still_allowed(&paths, "openagora:notes", "Notes", "Notes", false));
-        assert!(!still_allowed(&paths, "openagora:notes", "Notes", "Notes", true));
+        assert!(!still_allowed(
+            &paths,
+            "openagora:notes",
+            "Notes",
+            "Notes",
+            false
+        ));
+        assert!(!still_allowed(
+            &paths,
+            "openagora:notes",
+            "Notes",
+            "Notes",
+            true
+        ));
     }
 }

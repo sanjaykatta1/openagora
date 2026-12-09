@@ -49,6 +49,13 @@ pub struct AgentProfile {
     /// disconnecting can put it back.
     #[serde(default)]
     pub hooks_auto_accept_before: Option<bool>,
+    /// Binary metadata (`modified` timestamp + byte length) when `version` was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exe_mtime_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exe_mtime_nanos: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exe_len: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

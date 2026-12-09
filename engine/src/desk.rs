@@ -267,7 +267,7 @@ pub fn add(paths: &Paths, new: New) -> Result<Item> {
     };
     let _guard = state::lock(&lock_file(paths))?;
     ensure_dirs(paths)?;
-    sweep(paths)?;
+    sweep_locked(paths)?;
     let blob = sha256_hex(&new.bytes);
     let blob_path = blob_file(paths, &blob);
     if !blob_path.exists() {
@@ -330,7 +330,12 @@ fn read_item(path: &std::path::Path) -> Option<Item> {
 
 /// Every item still on the desk, newest first.
 pub fn list(paths: &Paths) -> Result<Vec<Item>> {
-    sweep(paths)?;
+    let _guard = state::lock(&lock_file(paths))?;
+    list_locked(paths)
+}
+
+fn list_locked(paths: &Paths) -> Result<Vec<Item>> {
+    sweep_locked(paths)?;
     let Ok(entries) = fs::read_dir(dir(paths).join("items")) else {
         return Ok(Vec::new());
     };
@@ -389,15 +394,16 @@ pub fn remove(paths: &Paths, id: &str) -> Result<bool> {
     if !valid_id(id) {
         return Ok(false);
     }
+    let _guard = state::lock(&lock_file(paths))?;
     let removed = fs::remove_file(item_file(paths, id)).is_ok();
-    sweep(paths)?;
+    sweep_locked(paths)?;
     Ok(removed)
 }
 
 /// Clears the desk. Returns how many items went.
 pub fn clear(paths: &Paths) -> Result<usize> {
     let _guard = state::lock(&lock_file(paths))?;
-    let count = list(paths)?.len();
+    let count = list_locked(paths)?.len();
     let root = dir(paths);
     if root.exists() {
         fs::remove_dir_all(&root).with_context(|| format!("clearing {}", root.display()))?;
@@ -407,6 +413,11 @@ pub fn clear(paths: &Paths) -> Result<usize> {
 
 /// Removes expired items, and payloads no item points to any more.
 pub fn sweep(paths: &Paths) -> Result<()> {
+    let _guard = state::lock(&lock_file(paths))?;
+    sweep_locked(paths)
+}
+
+fn sweep_locked(paths: &Paths) -> Result<()> {
     let items_dir = dir(paths).join("items");
     let Ok(entries) = fs::read_dir(&items_dir) else {
         return Ok(());

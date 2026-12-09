@@ -1192,7 +1192,10 @@ fn read_window_and_capture_window_keep_text_and_image_once_grants_separate() {
 
     say(json!({"unavailable": "temporary failure"}));
     let (err_text, is_err) = sunday.call("read_window", json!({}), &mut no_questions);
-    assert!(is_err && err_text.contains("temporary failure"), "{err_text}");
+    assert!(
+        is_err && err_text.contains("temporary failure"),
+        "{err_text}"
+    );
 
     // Restored text/* once grant still works on retry, then expires.
     say(json!({"31": {"title": "Docs — Mozilla Firefox", "text": "Restored text"}}));

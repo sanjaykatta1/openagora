@@ -900,13 +900,121 @@ fn t3_code_is_in_readable_agents_and_ungranted_agents_do_not_hang_digest() {
     env.ok(&["sessions", "allow", "claude-code"]);
     fs::write(env.data.join("memory.toml"), "digest = true\n").unwrap();
     let _again = McpClient::start(&env, "sunday", true);
-    wait_for("subset digest to run without hanging on ungranted t3code", || {
-        !oneshots(&env).is_empty()
-    });
+    wait_for(
+        "subset digest to run without hanging on ungranted t3code",
+        || !oneshots(&env).is_empty(),
+    );
     let prompt = oneshots(&env).last().unwrap()["prompt"]
         .as_str()
         .unwrap()
         .to_string();
     assert!(prompt.contains("claude-code"), "{prompt}");
     assert!(!prompt.contains("t3code"), "{prompt}");
+}
+
+#[test]
+fn digest_enforces_always_only_session_reading_even_when_agent_omitted() {
+    let t3 = FakeT3::start();
+    let mut env = Env::new();
+    let home = env.home.clone();
+    claude_sessions(&home);
+    codex_sessions(&home);
+    env.env("CLAUDE_CONFIG_DIR", home.join(".claude").to_str().unwrap());
+    env.env("CODEX_HOME", home.join(".codex").to_str().unwrap());
+    env.env("OPENAGORA_TICK_SECONDS", "1");
+    env.env("OPENAGORA_DIGEST_SECONDS", "1");
+    env.env("FAKE_DIGEST_MCP_PROBE", "1");
+    env.install_hermes_by_hand();
+    env.ok(&["sunday", "setup", "--fresh"]);
+    env.ok(&["sunday", "connect", "--yes"]);
+    connect_t3(&mut env, &t3);
+
+    // Claude Code is Always, Codex is Once (must NOT be consumed or prompted),
+    // and T3 Code has no session grant.
+    env.ok(&["sessions", "allow", "claude-code"]);
+    openagora::broker::grant(
+        &openagora::paths::Paths {
+            root: env.data.clone(),
+        },
+        openagora::broker::Grant {
+            client: "sunday".into(),
+            source: "sessions:codex".into(),
+            source_name: "Codex sessions".into(),
+            destination: "sunday".into(),
+            family: "sessions/*".into(),
+            scope: openagora::broker::Scope::Once,
+            granted_at: 1,
+        },
+    )
+    .unwrap();
+    fs::write(env.data.join("memory.toml"), "digest = true\n").unwrap();
+
+    // Start the daemon and attach a Desktop window that panics if the digest
+    // ever tries to ask interactively.
+    env.ok(&["daemon", "start", "--json"]);
+    let _desktop = Desktop::connect_with(
+        &env,
+        json!({"pid": 4242}),
+        Some(Box::new(|req| {
+            panic!("digest must not ask desktop window: {req}")
+        })),
+    );
+
+    let replies_path = env.sunday_dir().join(".fake-mcp-replies");
+    wait_for("digest probe replies to complete", || {
+        fs::read_to_string(&replies_path)
+            .unwrap_or_default()
+            .contains("\"id\":4")
+    });
+
+    let replies: Vec<Value> = fs::read_to_string(&replies_path)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let by_id = |id: u64| {
+        replies.iter().find(|r| r["id"] == id).unwrap()["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+
+    // coding_activity({}) returned Claude Code's Always sessions and skipped Codex/T3 Code.
+    let activity_text = by_id(2);
+    assert!(
+        activity_text.contains("Fix the flaky parser test"),
+        "{activity_text}"
+    );
+    assert!(
+        activity_text.contains("memory digest only reads coding agents you always allow"),
+        "{activity_text}"
+    );
+    assert!(
+        !activity_text.contains("Add rate limiting") && !activity_text.contains("Fix the crash"),
+        "{activity_text}"
+    );
+
+    // coding_session on Once-granted Codex and ungranted T3 Code refused without asking.
+    let codex_text = by_id(3);
+    assert!(
+        codex_text.contains("memory digest only reads coding agents you always allow"),
+        "{codex_text}"
+    );
+    let t3_text = by_id(4);
+    assert!(
+        t3_text.contains("memory digest only reads coding agents you always allow"),
+        "{t3_text}"
+    );
+
+    // Codex's Once grant was NOT consumed by the headless digest.
+    let grants = env.json(&["grants", "list", "--json"]);
+    assert!(
+        grants
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|g| g["source"] == "sessions:codex" && g["scope"] == "once"),
+        "{grants}"
+    );
 }

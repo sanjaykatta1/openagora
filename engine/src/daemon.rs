@@ -106,7 +106,9 @@ fn handle(stream: Stream, gateway: Arc<Gateway>) -> Result<()> {
     match role {
         "probe" => Ok(()),
         "mcp" => {
-            let client = Arc::new(Client::new(client, Peer::new(Box::new(send))));
+            let digest = hello["hello"]["digest"].as_bool().unwrap_or(false);
+            let client =
+                Arc::new(Client::new(client, Peer::new(Box::new(send))).with_digest(digest));
             gateway.register(&client);
             mcp::serve(reader, client, gateway)
         }
@@ -203,7 +205,8 @@ fn desktop_loop(
 /// daemon if needed. Nothing else is ever written to stdout.
 pub fn bridge(paths: &Paths, catalog: Option<&std::path::Path>, client: &str) -> Result<()> {
     let mut stream = ipc::connect_or_start(paths, catalog)?;
-    ipc::hello(&mut stream, "mcp", client)?;
+    let digest = std::env::var_os("OPENAGORA_DIGEST").is_some_and(|v| !v.is_empty());
+    ipc::hello_with(&mut stream, "mcp", client, digest)?;
     let (mut recv, mut send) = stream.split();
     std::thread::spawn(move || {
         let mut stdout = std::io::stdout();

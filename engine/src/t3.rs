@@ -1173,7 +1173,10 @@ mod tests {
         let over = "é".repeat(MAX_RESULT + 5);
         let shortened = shorten_result(over, "T3 Code");
         assert!(shortened.contains("Shortened: read the rest in T3 Code."));
-        assert_eq!(shortened.lines().next().unwrap().chars().count(), MAX_RESULT);
+        assert_eq!(
+            shortened.lines().next().unwrap().chars().count(),
+            MAX_RESULT
+        );
 
         assert_eq!(project_label("proj-1", "OpenAgora"), "OpenAgora");
         assert_eq!(project_label("proj-1", ""), "proj-1");

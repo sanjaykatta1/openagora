@@ -548,7 +548,10 @@ mod tests {
         let long = "é".repeat(MAX_CHARS + 10);
         assert_eq!(tidy(&long).chars().count(), MAX_CHARS);
 
-        let many = (0..70_000).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
+        let many = (0..70_000)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
         let tidied = tidy(&many);
         assert_eq!(tidied.chars().count(), MAX_CHARS);
         assert!(tidied.starts_with("line 0\nline 1\n"));

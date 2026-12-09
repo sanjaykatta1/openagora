@@ -355,8 +355,9 @@ impl OpenCode {
         {
             let _ = process::stop(pid, Duration::from_secs(5));
             let _ = child.wait();
-            return Err(e)
-                .with_context(|| format!("{NAME}'s server didn't come up (see {})", log.display()));
+            return Err(e).with_context(|| {
+                format!("{NAME}'s server didn't come up (see {})", log.display())
+            });
         }
         if let Err(e) = state::write_private(
             &run_file(&self.paths),

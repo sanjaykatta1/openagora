@@ -174,7 +174,7 @@ impl Gateway {
     }
 
     /// Every coding agent whose sessions OpenAgora can read here.
-    fn readers(&self) -> Vec<Box<dyn Reader>> {
+    pub(crate) fn readers(&self) -> Vec<Box<dyn Reader>> {
         let home = crate::paths::home().ok();
         let mut all: Vec<Box<dyn Reader>> = Vec::new();
         if let Some(home) = &home {
@@ -436,6 +436,7 @@ fn full(agent: &str, session: &Session) -> String {
         stamp(session.started_at),
         stamp(session.updated_at),
     );
+    let mut chars = text.chars().count();
     let mut shown = 0;
     for (n, turn) in session.turns.iter().enumerate() {
         let who = match turn.role {
@@ -443,7 +444,8 @@ fn full(agent: &str, session: &Session) -> String {
             Role::Assistant => agent,
         };
         let line = format!("\n{who}: {}\n", shorten(&turn.text, LONG));
-        if text.len() + line.len() > MAX_SESSION_TEXT {
+        let line_chars = line.chars().count();
+        if chars + line_chars > MAX_SESSION_TEXT {
             text.push_str(&format!(
                 "\n[…{} more messages not shown.]\n",
                 session.turns.len() - n
@@ -451,6 +453,7 @@ fn full(agent: &str, session: &Session) -> String {
             break;
         }
         text.push_str(&line);
+        chars += line_chars;
         shown += 1;
     }
     if shown == 0 && session.turns.is_empty() {
@@ -1018,19 +1021,32 @@ impl Reader for Codex {
         if !valid_session_id(id) {
             return Ok(None);
         }
+        let exact = format!("{id}.jsonl");
         let ends = format!("-{id}.jsonl");
         let reverted = format!("-{id}_");
+        let bare_reverted = format!("{id}_");
         let titles = self.titles();
-        match self.files().into_iter().find(|path| {
+        let files = self.files();
+        if let Some(path) = files.iter().find(|path| {
             let name = path
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            name.ends_with(&ends) || name.contains(&reverted)
+            name == exact
+                || name.ends_with(&ends)
+                || name.starts_with(&bare_reverted)
+                || name.contains(&reverted)
         }) {
-            Some(path) => self.read(&path, &titles).map(Some),
-            None => Ok(None),
+            return self.read(path, &titles).map(Some);
         }
+        for path in &files {
+            if let Ok(session) = self.read(path, &titles) {
+                if session.id == id {
+                    return Ok(Some(session));
+                }
+            }
+        }
+        Ok(None)
     }
 }
 
@@ -1047,6 +1063,10 @@ pub struct OpenCode {
 enum Tables {
     V1,
     V2,
+}
+
+fn ms_to_secs(ms: i64) -> u64 {
+    u64::try_from(ms / 1000).unwrap_or(0)
 }
 
 impl OpenCode {
@@ -1094,8 +1114,8 @@ impl OpenCode {
                     id: row.get(0)?,
                     title: row.get::<_, Option<String>>(1)?,
                     project: row.get::<_, Option<String>>(2)?.filter(|d| !d.is_empty()),
-                    started_at: (row.get::<_, i64>(3)? / 1000) as u64,
-                    updated_at: (row.get::<_, i64>(4)? / 1000) as u64,
+                    started_at: ms_to_secs(row.get::<_, i64>(3)?),
+                    updated_at: ms_to_secs(row.get::<_, i64>(4)?),
                     turns: Vec::new(),
                 })
             })?;
@@ -1143,7 +1163,7 @@ impl OpenCode {
                     };
                     if let Some(text) = text.map(|t| t.trim().to_string()).filter(|t| !t.is_empty())
                     {
-                        push_turn(&mut turns, role, text, Some((at / 1000) as u64));
+                        push_turn(&mut turns, role, text, Some(ms_to_secs(at)));
                     }
                 }
             }
@@ -1178,7 +1198,7 @@ impl OpenCode {
                         .map(str::trim)
                         .filter(|t| !t.is_empty())
                     {
-                        push_turn(&mut turns, role, text.to_string(), Some((at / 1000) as u64));
+                        push_turn(&mut turns, role, text.to_string(), Some(ms_to_secs(at)));
                     }
                 }
             }
@@ -1199,7 +1219,10 @@ impl Reader for OpenCode {
     fn sessions(&self, since: u64) -> Result<Vec<Session>> {
         let db = self.open()?;
         let mut found = Vec::new();
-        for (mut session, tables) in self.listed(&db, since as i64 * 1000, None)? {
+        let since_ms = i64::try_from(since)
+            .unwrap_or(i64::MAX)
+            .saturating_mul(1000);
+        for (mut session, tables) in self.listed(&db, since_ms, None)? {
             session.turns = Self::turns(&db, &session.id, tables)?;
             if !session.turns.is_empty() {
                 found.push(session);
@@ -1270,5 +1293,86 @@ mod tests {
             parse_time("2026-10-11T07:00:00Z")
         );
         assert_eq!(since("last week", now, 0), None);
+    }
+
+    #[test]
+    fn full_session_caps_by_chars_not_bytes() {
+        // 20 turns of 2500 two-byte chars (~50,000 chars < MAX_SESSION_TEXT, ~100,000 bytes > MAX_SESSION_TEXT).
+        let turns = (0..20)
+            .map(|_| Turn {
+                role: Role::User,
+                text: "é".repeat(2_500),
+                at: Some(1_791_711_000),
+            })
+            .collect();
+        let session = Session {
+            id: "s1".into(),
+            title: None,
+            project: None,
+            started_at: 1_791_711_000,
+            updated_at: 1_791_711_000,
+            turns,
+        };
+        let rendered = full("Claude Code", &session);
+        assert!(!rendered.contains("more messages not shown"), "{rendered}");
+    }
+
+    #[test]
+    fn codex_session_matches_stem_and_meta_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions_dir = dir.path().join("sessions/2026/10/11");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+
+        // Bare <id>.jsonl with no session_meta (falls back to file stem as id).
+        std::fs::write(
+            sessions_dir.join("bare-id-1.jsonl"),
+            "{\"type\":\"event_msg\",\"timestamp\":\"2026-10-11T09:30:00Z\",\"payload\":{\"type\":\"user_message\",\"message\":\"hi bare\"}}\n",
+        )
+        .unwrap();
+
+        // Non-matching filename whose session_meta carries the id.
+        std::fs::write(
+            sessions_dir.join("custom-name.jsonl"),
+            "{\"type\":\"session_meta\",\"timestamp\":\"2026-10-11T09:30:00Z\",\"payload\":{\"id\":\"meta-id-2\",\"timestamp\":\"2026-10-11T09:30:00Z\"}}\n\
+             {\"type\":\"event_msg\",\"timestamp\":\"2026-10-11T09:31:00Z\",\"payload\":{\"type\":\"user_message\",\"message\":\"hi meta\"}}\n",
+        )
+        .unwrap();
+
+        let reader = Codex {
+            home: dir.path().to_path_buf(),
+        };
+        let bare = reader.session("bare-id-1").unwrap().unwrap();
+        assert_eq!(bare.turns[0].text, "hi bare");
+        let meta = reader.session("meta-id-2").unwrap().unwrap();
+        assert_eq!(meta.turns[0].text, "hi meta");
+        assert!(reader.session("missing-id").unwrap().is_none());
+    }
+
+    #[test]
+    fn opencode_clamps_negative_timestamps_and_large_since() {
+        assert_eq!(ms_to_secs(-5_000), 0);
+        assert_eq!(ms_to_secs(5_500), 5);
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("opencode.db");
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, parent_id TEXT, title TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER);
+             CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, seq INTEGER, type TEXT, time_created INTEGER, data TEXT);
+             INSERT INTO session_v2 VALUES ('neg', NULL, 'Old', '/tmp', -5000, 10000);
+             INSERT INTO session_message VALUES ('m1', 'neg', 1, 'user', -2000, '{\"text\":\"hello\"}');",
+        )
+        .unwrap();
+        drop(db);
+
+        let reader = OpenCode { db: db_path };
+        let list = reader.sessions(0).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].started_at, 0);
+        assert_eq!(list[0].updated_at, 10);
+        assert_eq!(list[0].turns[0].at, Some(0));
+
+        // Large since saturates rather than wrapping negative.
+        assert!(reader.sessions(u64::MAX).unwrap().is_empty());
     }
 }

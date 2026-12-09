@@ -94,6 +94,20 @@ async function run() {
   await waitFor(async () => (await indicator.count()) === 0, 'the sidebar indicator to go');
   daemon.send({ method: 'background/state', params: { on: false, paused: false, paused_until: null, keep_days: 14 } });
   await waitFor(async () => !/Background capture/.test((await tray(app)).tooltip), 'the tray to stop showing background capture');
+
+  // External tray/daemon state pushes keep BackgroundSettings in sync while open.
+  const callsBeforeTray = (await fakeCalls(app)).length;
+  daemon.send({ method: 'background/state', params: { on: true, paused: true, paused_until: null, keep_days: 7 } });
+  await waitFor(async () => await mode.isChecked(), 'BackgroundSettings switch to turn on from tray');
+  await rows.getByText('Paused', { exact: true }).waitFor();
+  await rows.getByRole('button', { name: 'Resume' }).waitFor();
+  daemon.send({ method: 'background/state', params: { on: true, paused: false, paused_until: null, keep_days: 30 } });
+  await rows.getByText('Capturing', { exact: true }).waitFor();
+  await rows.getByRole('button', { name: 'Pause for an hour' }).waitFor();
+  await waitFor(async () => (await keep.inputValue()) === '30', 'BackgroundSettings keepDays to sync from tray');
+  daemon.send({ method: 'background/state', params: { on: false, paused: false, paused_until: null, keep_days: 30 } });
+  await waitFor(async () => !(await mode.isChecked()), 'BackgroundSettings switch to turn off from tray');
+  assert.equal((await fakeCalls(app)).length, callsBeforeTray);
   assert.deepEqual(session.errors, []);
   console.log('Background mode UI passed: off by default, on after reading what it keeps, pause and resume, how long it keeps, clear all, off; sidebar and tray show it.');
 }

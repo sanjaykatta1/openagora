@@ -493,3 +493,23 @@ fn pending_identity_cleanup_survives_a_missing_hermes_and_retries_during_setup()
     );
     assert_only_sunday(&env);
 }
+
+#[test]
+fn sunday_report_picks_up_external_hermes_version_change() {
+    let env = Env::new();
+    env.install_hermes_by_hand();
+    env.ok(&["sunday", "setup", "--fresh"]);
+    let before = env.json(&["sunday", "status", "--json"]);
+    assert_eq!(before["version"], "0.21.6");
+
+    // Hermes updates outside OpenAgora; sunday status reads live --version and
+    // refreshes the cached profile record.
+    fs::write(env.hermes_root().join(".fake-version"), "0.22.0\n").unwrap();
+    let after = env.json(&["sunday", "status", "--json"]);
+    assert_eq!(after["version"], "0.22.0");
+    assert!(
+        fs::read_to_string(env.data.join("state/hermes.profile.toml"))
+            .unwrap()
+            .contains("version = \"0.22.0\"")
+    );
+}

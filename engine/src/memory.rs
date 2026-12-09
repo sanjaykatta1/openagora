@@ -14,6 +14,7 @@ use crate::apps::Engine;
 use crate::audit::Entry;
 use crate::broker::{self, Scope};
 use crate::capture::SUNDAY;
+use crate::catalog::Catalog;
 use crate::manifest::Manifest;
 use crate::paths::Paths;
 use crate::sessions;
@@ -94,6 +95,7 @@ fn saved(paths: &Paths) -> Saved {
 /// off (another process) while a run is under way, and the run must not
 /// turn it back on.
 fn update(paths: &Paths, change: impl FnOnce(&mut Saved)) -> Result<()> {
+    let _lock = state::lock(&saved_file(paths).with_extension("toml.lock"))?;
     let mut saved = saved(paths);
     change(&mut saved);
     state::write(&saved_file(paths), &saved)
@@ -154,14 +156,30 @@ fn sunday(engine: &Engine, m: &Manifest) -> Result<Hermes> {
 }
 
 /// The coding agents whose sessions OpenAgora can read on this computer.
-pub fn readable_agents() -> Vec<(String, String)> {
-    let Ok(home) = crate::paths::home() else {
-        return Vec::new();
+pub fn readable_agents(engine: &Engine, catalog: &Catalog) -> Vec<(String, String)> {
+    let mut found: Vec<(String, String)> = match crate::paths::home() {
+        Ok(home) => sessions::readers_at(&home)
+            .iter()
+            .map(|r| (r.agent().to_string(), r.name().to_string()))
+            .collect(),
+        Err(_) => Vec::new(),
     };
-    sessions::readers_at(&home)
-        .iter()
-        .map(|r| (r.agent().to_string(), r.name().to_string()))
-        .collect()
+    for listing in catalog.listings.values() {
+        let m = &listing.manifest;
+        if m.destination
+            .as_ref()
+            .is_some_and(|d| d.adapter.as_deref() == Some("t3code"))
+            && engine.installed(&m.id).ok().flatten().is_some()
+            && crate::connections::get(&engine.paths, &m.id)
+                .ok()
+                .flatten()
+                .is_some_and(|c| c.usable())
+            && !found.iter().any(|(id, _)| id == &m.id)
+        {
+            found.push((m.id.clone(), m.name.clone()));
+        }
+    }
+    found
 }
 
 fn provider_of(hermes: &Hermes) -> Result<Option<String>> {
@@ -171,10 +189,10 @@ fn provider_of(hermes: &Hermes) -> Result<Option<String>> {
         .filter(|p| !p.is_empty()))
 }
 
-pub fn status(engine: &Engine, m: &Manifest) -> Result<Status> {
+pub fn status(engine: &Engine, catalog: &Catalog, m: &Manifest) -> Result<Status> {
     let hermes = sunday(engine, m)?;
     let saved = saved(&engine.paths);
-    let sessions = readable_agents()
+    let sessions = readable_agents(engine, catalog)
         .into_iter()
         .map(|(agent, name)| AgentSessions {
             always: matches!(
@@ -315,18 +333,51 @@ impl crate::gateway::Gateway {
         let since = saved
             .covered_to
             .unwrap_or_else(|| now.saturating_sub(24 * 3600));
-        let (changed, _) = self.gather_sessions(since, None);
-        if changed.is_empty() {
+        let readers = self.readers();
+        let allowed_readers: Vec<_> = readers
+            .iter()
+            .filter(|r| {
+                matches!(
+                    broker::allowed(
+                        &self.paths,
+                        SUNDAY,
+                        &sessions::source_key(r.agent()),
+                        SUNDAY,
+                        "sessions/*"
+                    ),
+                    Ok(Some(Scope::Always))
+                )
+            })
+            .collect();
+        if allowed_readers.is_empty() {
+            return Ok(());
+        }
+        let changed: usize = allowed_readers
+            .iter()
+            .filter_map(|r| r.sessions(since).ok())
+            .map(|s| s.len())
+            .sum();
+        if changed == 0 {
             return Ok(());
         }
         let catalog = self.catalog()?;
         let m = catalog
             .agent()
             .context("this catalog has no personal agent")?;
-        let hermes = sunday(&Engine::new()?, m)?;
+        let hermes = sunday(&self.engine()?, m)?;
         let mut entry = Entry::new("openagora", "memory_digest", "run");
         entry.decision = "allowed".into();
-        let ran = hermes.oneshot(&digest_prompt(since), DIGEST_SKILL, DIGEST_TOOLSETS);
+        let prompt = if allowed_readers.len() == readers.len() {
+            digest_prompt(since)
+        } else {
+            let agents: Vec<&str> = allowed_readers.iter().map(|r| r.agent()).collect();
+            format!(
+                "{} Only read these always-allowed agents by passing agent ({}) to coding_activity; never omit agent.",
+                digest_prompt(since),
+                agents.join(", ")
+            )
+        };
+        let ran = hermes.oneshot(&prompt, DIGEST_SKILL, DIGEST_TOOLSETS);
         let answered = match &ran {
             Ok(answer) => {
                 let line = answer
@@ -337,7 +388,7 @@ impl crate::gateway::Gateway {
                     .chars()
                     .take(300)
                     .collect::<String>();
-                entry.outcome = format!("{} sessions: {line}", changed.len());
+                entry.outcome = format!("{changed} sessions: {line}");
                 Some(line)
             }
             Err(e) => {

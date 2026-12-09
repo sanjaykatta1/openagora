@@ -51,8 +51,12 @@ pub enum Status {
 
 impl Engine {
     pub fn new() -> Result<Engine> {
+        Self::with_paths(Paths::from_env()?)
+    }
+
+    pub fn with_paths(paths: Paths) -> Result<Engine> {
         Ok(Engine {
-            paths: Paths::from_env()?,
+            paths,
             os: Os::current().context("this operating system is not supported")?,
             arch: Arch::current(),
         })
@@ -347,6 +351,7 @@ impl Engine {
                 log.display()
             );
         }
+        process::reap(child);
         if let Some(marker) = &m.ui.url_from_log_after {
             match wait_for_logged_url(&log, log_start, marker, LOGGED_URL_TIMEOUT) {
                 Some(url) => {

@@ -225,6 +225,10 @@ impl Gateway {
         }
     }
 
+    pub(crate) fn engine(&self) -> Result<Engine> {
+        Engine::with_paths(self.paths.clone())
+    }
+
     pub(crate) fn audit(&self, entry: &Entry) {
         if let Err(e) = audit::record(&self.paths, entry) {
             eprintln!("openagora: writing the audit log: {e:#}");
@@ -372,7 +376,7 @@ impl Handler for Gateway {
         }
         let result = (|| -> Result<ToolResult> {
             let catalog = self.catalog()?;
-            let engine = Engine::new()?;
+            let engine = self.engine()?;
             if name == "store_search" {
                 return Ok(search(
                     &engine,
@@ -544,16 +548,23 @@ impl Gateway {
             self.audit(&entry);
             return ToolResult::error(refusal);
         }
-        if !self.busy.lock().unwrap().insert(m.id.clone()) {
+        let Some(_busy) = self.acquire_busy(&m.id) else {
             return ToolResult::error(format!(
                 "{} is already being installed, updated or removed. Wait for that to finish.",
                 m.name
             ));
-        }
+        };
         let result = self.change_confirmed(client, engine, m, action, &mut entry);
-        self.busy.lock().unwrap().remove(&m.id);
         self.audit(&entry);
         result
+    }
+
+    fn acquire_busy(&self, id: &str) -> Option<BusyGuard<'_>> {
+        let mut set = self.busy.lock().unwrap_or_else(|e| e.into_inner());
+        set.insert(id.to_string()).then(|| BusyGuard {
+            busy: &self.busy,
+            id: id.to_string(),
+        })
     }
 
     fn change_confirmed(
@@ -718,5 +729,41 @@ impl Gateway {
         };
         self.audit(&entry);
         result
+    }
+}
+
+/// Releases an app id from `Gateway::busy` even if an operation panics.
+struct BusyGuard<'a> {
+    busy: &'a Mutex<BTreeSet<String>>,
+    id: String,
+}
+
+impl Drop for BusyGuard<'_> {
+    fn drop(&mut self) {
+        let mut set = self.busy.lock().unwrap_or_else(|e| e.into_inner());
+        set.remove(&self.id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn busy_guard_releases_on_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        let gateway = Gateway::new(
+            Paths {
+                root: dir.path().to_path_buf(),
+            },
+            None,
+        );
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = gateway.acquire_busy("notes").expect("first acquire");
+            assert!(gateway.acquire_busy("notes").is_none());
+            panic!("boom");
+        }));
+        assert!(panicked.is_err());
+        assert!(gateway.acquire_busy("notes").is_some());
     }
 }

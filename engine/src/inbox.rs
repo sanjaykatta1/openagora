@@ -3,7 +3,6 @@
 //! with what message, and whether the agent was told about it or read it.
 
 use std::path::PathBuf;
-use std::sync::Mutex;
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -11,9 +10,6 @@ use serde::{Deserialize, Serialize};
 use crate::desk::{self, Item};
 use crate::paths::Paths;
 use crate::state;
-
-/// Inboxes change one at a time.
-static WRITE: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Sent {
@@ -43,8 +39,8 @@ fn file(paths: &Paths, agent: &str) -> PathBuf {
 }
 
 fn change(paths: &Paths, agent: &str, edit: impl FnOnce(&mut Vec<Sent>)) -> Result<()> {
-    let _guard = WRITE.lock().unwrap();
     let path = file(paths, agent);
+    let _guard = state::lock(&path.with_extension("toml.lock"))?;
     let mut inbox = state::read::<Inbox>(&path)?.unwrap_or_default();
     edit(&mut inbox.sent);
     state::write(&path, &inbox)

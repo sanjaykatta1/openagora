@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::audit::Entry;
-use crate::broker::{self, IMAGES, Scope};
+use crate::broker::{self, IMAGES, Scope, TEXT};
 use crate::capture::{SUNDAY, Target, Verdict};
 use crate::gateway::Gateway;
 use crate::mcp::{Client, ToolResult};
@@ -140,9 +140,11 @@ pub fn settings(paths: &Paths) -> Settings {
 /// Changes the settings, from what's saved now.
 pub fn update(paths: &Paths, change: impl FnOnce(&mut Settings)) -> Result<Settings> {
     ensure_dirs(paths)?;
+    let path = settings_file(paths);
+    let _guard = state::lock(&path.with_extension("toml.lock"))?;
     let mut settings = settings(paths);
     change(&mut settings);
-    state::write(&settings_file(paths), &settings)?;
+    state::write(&path, &settings)?;
     Ok(settings)
 }
 
@@ -291,7 +293,7 @@ pub fn get(paths: &Paths, id: &str) -> Result<Option<Capture>> {
             |r| {
                 Ok(Capture {
                     id: format!("h-{}", r.get::<_, i64>(0)?),
-                    at: r.get::<_, i64>(1)? as u64,
+                    at: u64::try_from(r.get::<_, i64>(1)?).unwrap_or(0),
                     app: r.get(2)?,
                     key: r.get(3)?,
                     title: r.get(4)?,
@@ -341,7 +343,7 @@ pub fn search(
     let map = |r: &rusqlite::Row| -> rusqlite::Result<Hit> {
         Ok(Hit {
             id: format!("h-{}", r.get::<_, i64>(0)?),
-            at: r.get::<_, i64>(1)? as u64,
+            at: u64::try_from(r.get::<_, i64>(1)?).unwrap_or(0),
             app: r.get(2)?,
             key: r.get(3)?,
             title: r.get(4)?,
@@ -435,9 +437,9 @@ pub fn status(paths: &Paths) -> Result<Status> {
             db.query_row("SELECT count(*), min(at), max(at) FROM captures", [], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?))
             })?;
-        status.captures = count as u64;
-        status.oldest = oldest.map(|v| v as u64);
-        status.newest = newest.map(|v| v as u64);
+        status.captures = u64::try_from(count).unwrap_or(0);
+        status.oldest = oldest.and_then(|v| u64::try_from(v).ok());
+        status.newest = newest.and_then(|v| u64::try_from(v).ok());
         let files = fs::read_dir(dir(paths))
             .into_iter()
             .flatten()
@@ -523,18 +525,29 @@ pub fn tools() -> Vec<Value> {
 
 /// Whether Sunday may still see what a capture came from: always allowed,
 /// and not on the never-capture list.
-fn still_allowed(paths: &Paths, key: &str, app: &str, title: &str) -> bool {
+fn still_allowed(paths: &Paths, key: &str, app: &str, title: &str, has_image: bool) -> bool {
     let source = broker::Source {
         app,
         key,
         title: Some(title),
         exe: None,
     };
-    matches!(broker::never(paths, &source), Ok(None))
-        && matches!(
-            broker::allowed(paths, SUNDAY, key, SUNDAY, IMAGES),
-            Ok(Some(Scope::Always))
-        )
+    if !matches!(broker::never(paths, &source), Ok(None)) {
+        return false;
+    }
+    let image_ok = matches!(
+        broker::allowed(paths, SUNDAY, key, SUNDAY, IMAGES),
+        Ok(Some(Scope::Always))
+    );
+    if has_image {
+        image_ok
+    } else {
+        image_ok
+            || matches!(
+                broker::allowed(paths, SUNDAY, key, SUNDAY, TEXT),
+                Ok(Some(Scope::Always))
+            )
+    }
 }
 
 impl Gateway {
@@ -555,7 +568,11 @@ impl Gateway {
         };
         // Only apps Sunday may always see: background mode never uses up a
         // "once", and never looks at a never-listed app.
-        if self.verdict(SUNDAY, &target)? != Verdict::Allowed(Scope::Always) {
+        let can_image =
+            self.verdict_for(SUNDAY, &target, IMAGES)? == Verdict::Allowed(Scope::Always);
+        let can_text =
+            self.verdict_for(SUNDAY, &target, TEXT)? == Verdict::Allowed(Scope::Always);
+        if !can_image && !can_text {
             return Ok(());
         }
         let key = target.key();
@@ -569,46 +586,60 @@ impl Gateway {
                 }
             }
         }
-        self.background_capture(&target, now)
+        self.background_capture(&target, now, can_image, can_text)
     }
 
     /// Captures `target` into the history: its text, and its picture when
     /// OpenAgora's window is open.
-    fn background_capture(&self, target: &Target, now: u64) -> Result<()> {
+    fn background_capture(
+        &self,
+        target: &Target,
+        now: u64,
+        can_image: bool,
+        can_text: bool,
+    ) -> Result<()> {
         let Ok(target) = self.refresh(target) else {
             return Ok(());
         };
         let desktop = self.desktop();
-        let (text_title, text) = match &target {
-            Target::Tab { .. } => match &desktop {
-                Some(desktop) => desktop
-                    .request(
-                        "capture/text",
-                        json!({"target": target.wire()}),
-                        READ_WITHIN,
-                    )
-                    .map(|r| {
-                        (
-                            r["title"].as_str().map(str::to_string),
-                            screen_text::tidy(r["text"].as_str().unwrap_or_default()),
+        let (text_title, text) = if can_text {
+            match &target {
+                Target::Tab { .. } => match &desktop {
+                    Some(desktop) => desktop
+                        .request(
+                            "capture/text",
+                            json!({"target": target.wire()}),
+                            READ_WITHIN,
                         )
-                    })
+                        .map(|r| {
+                            (
+                                r["title"].as_str().map(str::to_string),
+                                screen_text::tidy(r["text"].as_str().unwrap_or_default()),
+                            )
+                        })
+                        .unwrap_or_default(),
+                    None => (None, String::new()),
+                },
+                Target::Window(w) => screen_text::read(w)
+                    .map(|r| (r.title, r.text))
                     .unwrap_or_default(),
-                None => (None, String::new()),
-            },
-            Target::Window(w) => screen_text::read(w)
-                .map(|r| (r.title, r.text))
-                .unwrap_or_default(),
+            }
+        } else {
+            (None, String::new())
         };
-        let picture = desktop.as_ref().and_then(|desktop| {
-            desktop
-                .request(
-                    "capture/window",
-                    json!({"target": target.wire(), "max": MAX_EDGE, "purpose": "background"}),
-                    CAPTURE_WITHIN,
-                )
-                .ok()
-        });
+        let picture = if can_image {
+            desktop.as_ref().and_then(|desktop| {
+                desktop
+                    .request(
+                        "capture/window",
+                        json!({"target": target.wire(), "max": MAX_EDGE, "purpose": "background"}),
+                        CAPTURE_WITHIN,
+                    )
+                    .ok()
+            })
+        } else {
+            None
+        };
         let title = picture
             .as_ref()
             .and_then(|p| p["title"].as_str().map(str::to_string))
@@ -622,7 +653,7 @@ impl Gateway {
         }) else {
             return Ok(());
         };
-        if broker::never(&self.paths, &target.source(Some(&title)))?.is_some() {
+        if target.never(&self.paths, Some(&title))?.is_some() {
             return Ok(());
         }
         let image = picture.and_then(|p| {
@@ -736,7 +767,7 @@ impl Gateway {
             };
             let hits: Vec<Hit> = search(&self.paths, query, since, arguments["app"].as_str(), 100)?
                 .into_iter()
-                .filter(|h| still_allowed(&self.paths, &h.key, &h.app, &h.title))
+                .filter(|h| still_allowed(&self.paths, &h.key, &h.app, &h.title, h.image))
                 .take(MAX_HITS)
                 .collect();
             let state = if !settings.on {
@@ -797,8 +828,15 @@ impl Gateway {
             }
             let settings = settings(&self.paths);
             prune(&self.paths, state::now(), settings.keep_days)?;
-            let capture = get(&self.paths, id)?
-                .filter(|c| still_allowed(&self.paths, &c.key, &c.app, &c.title));
+            let capture = get(&self.paths, id)?.filter(|c| {
+                still_allowed(
+                    &self.paths,
+                    &c.key,
+                    &c.app,
+                    &c.title,
+                    c.image_type.is_some(),
+                )
+            });
             let Some(capture) = capture else {
                 entry.decision = "refused".into();
                 entry.outcome = "not found".into();
@@ -873,5 +911,42 @@ mod tests {
         assert!(!s.capturing(100));
         s.paused_until = Some(150);
         assert!(s.paused(100) && !s.paused(150));
+    }
+
+    #[test]
+    fn still_allowed_checks_never_and_text_image_grants() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            root: dir.path().to_path_buf(),
+        };
+        // Text-only Always grant satisfies has_image=false, not has_image=true.
+        broker::grant(
+            &paths,
+            broker::Grant {
+                client: SUNDAY.into(),
+                source: "openagora:notes".into(),
+                source_name: "Notes".into(),
+                destination: SUNDAY.into(),
+                family: broker::TEXT.into(),
+                scope: Scope::Always,
+                granted_at: 1,
+            },
+        )
+        .unwrap();
+        assert!(still_allowed(&paths, "openagora:notes", "Notes", "Notes", false));
+        assert!(!still_allowed(&paths, "openagora:notes", "Notes", "Notes", true));
+
+        // Adding bare tab id "notes" to never list blocks both image and text for openagora:notes.
+        broker::add_rule(
+            &paths,
+            broker::Rule {
+                name: "Notes".into(),
+                apps: vec!["notes".into()],
+                titles: vec![],
+            },
+        )
+        .unwrap();
+        assert!(!still_allowed(&paths, "openagora:notes", "Notes", "Notes", false));
+        assert!(!still_allowed(&paths, "openagora:notes", "Notes", "Notes", true));
     }
 }

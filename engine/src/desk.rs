@@ -9,7 +9,6 @@
 
 use std::fs;
 use std::path::PathBuf;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, bail};
@@ -236,8 +235,10 @@ pub fn image_type(bytes: &[u8]) -> Option<&'static str> {
 }
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
-/// Changes to an item already on the desk, one at a time.
-static CHANGE: Mutex<()> = Mutex::new(());
+
+fn lock_file(paths: &Paths) -> PathBuf {
+    paths.root.join("desk.lock")
+}
 
 /// Puts something on the desk.
 pub fn add(paths: &Paths, new: New) -> Result<Item> {
@@ -264,15 +265,21 @@ pub fn add(paths: &Paths, new: New) -> Result<Item> {
         }
         Kind::File => new.mime.clone(),
     };
+    let _guard = state::lock(&lock_file(paths))?;
     ensure_dirs(paths)?;
     sweep(paths)?;
     let blob = sha256_hex(&new.bytes);
     let blob_path = blob_file(paths, &blob);
     if !blob_path.exists() {
-        let partial = blob_path.with_extension("partial");
-        fs::write(&partial, &new.bytes)
-            .with_context(|| format!("writing {}", partial.display()))?;
-        fs::rename(&partial, &blob_path)?;
+        let partial = state::unique_tmp(&blob_path, "partial");
+        if let Err(e) = fs::write(&partial, &new.bytes) {
+            let _ = fs::remove_file(&partial);
+            return Err(e).with_context(|| format!("writing {}", partial.display()));
+        }
+        if let Err(e) = fs::rename(&partial, &blob_path) {
+            let _ = fs::remove_file(&partial);
+            return Err(e.into());
+        }
     }
     let now = state::now();
     let nanos = std::time::SystemTime::now()
@@ -305,10 +312,15 @@ pub fn add(paths: &Paths, new: New) -> Result<Item> {
         name: new.name,
     };
     let file = item_file(paths, &item.id);
-    let partial = file.with_extension("json.partial");
-    fs::write(&partial, serde_json::to_vec_pretty(&item)?)
-        .with_context(|| format!("writing {}", partial.display()))?;
-    fs::rename(&partial, &file)?;
+    let partial = state::unique_tmp(&file, "partial");
+    if let Err(e) = fs::write(&partial, serde_json::to_vec_pretty(&item)?) {
+        let _ = fs::remove_file(&partial);
+        return Err(e).with_context(|| format!("writing {}", partial.display()));
+    }
+    if let Err(e) = fs::rename(&partial, &file) {
+        let _ = fs::remove_file(&partial);
+        return Err(e.into());
+    }
     Ok(item)
 }
 
@@ -346,17 +358,22 @@ pub fn get(paths: &Paths, id: &str) -> Result<Option<Item>> {
 /// Lets one more client read an item (an agent Sunday sent it to). Returns
 /// the item as it is now; None if it expired.
 pub fn share(paths: &Paths, id: &str, client: &str) -> Result<Option<Item>> {
-    let _guard = CHANGE.lock().unwrap();
+    let _guard = state::lock(&lock_file(paths))?;
     let Some(mut item) = get(paths, id)? else {
         return Ok(None);
     };
     if !item.is_shared_with(client) {
         item.shared_with.push(client.to_string());
         let file = item_file(paths, id);
-        let partial = file.with_extension("json.partial");
-        fs::write(&partial, serde_json::to_vec_pretty(&item)?)
-            .with_context(|| format!("writing {}", partial.display()))?;
-        fs::rename(&partial, &file)?;
+        let partial = state::unique_tmp(&file, "partial");
+        if let Err(e) = fs::write(&partial, serde_json::to_vec_pretty(&item)?) {
+            let _ = fs::remove_file(&partial);
+            return Err(e).with_context(|| format!("writing {}", partial.display()));
+        }
+        if let Err(e) = fs::rename(&partial, &file) {
+            let _ = fs::remove_file(&partial);
+            return Err(e.into());
+        }
     }
     Ok(Some(item))
 }
@@ -379,6 +396,7 @@ pub fn remove(paths: &Paths, id: &str) -> Result<bool> {
 
 /// Clears the desk. Returns how many items went.
 pub fn clear(paths: &Paths) -> Result<usize> {
+    let _guard = state::lock(&lock_file(paths))?;
     let count = list(paths)?.len();
     let root = dir(paths);
     if root.exists() {

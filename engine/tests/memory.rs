@@ -830,3 +830,83 @@ fn sunday_keeps_what_it_remembers_and_a_digest_keeps_it_fresh() {
         "{rows:?}"
     );
 }
+
+#[test]
+fn t3_code_is_in_readable_agents_and_ungranted_agents_do_not_hang_digest() {
+    let t3 = FakeT3::start();
+    let mut env = Env::new();
+    let home = env.home.clone();
+    claude_sessions(&home);
+    env.env("CLAUDE_CONFIG_DIR", home.join(".claude").to_str().unwrap());
+    env.env("OPENAGORA_TICK_SECONDS", "1");
+    env.env("OPENAGORA_DIGEST_SECONDS", "1");
+    env.install_hermes_by_hand();
+    env.ok(&["sunday", "setup", "--fresh"]);
+    env.ok(&["sunday", "connect", "--yes"]);
+    connect_t3(&mut env, &t3);
+
+    // T3 Code is listed as a readable agent in memory status and granted by digest on.
+    let before_on = env.json(&["sunday", "memory", "status", "--json"]);
+    let before_agents: Vec<&str> = before_on["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["agent"].as_str().unwrap())
+        .collect();
+    assert!(before_agents.contains(&"t3code"), "{before_on}");
+    assert!(before_agents.contains(&"claude-code"), "{before_on}");
+
+    env.ok(&["sunday", "memory", "digest", "on", "--yes"]);
+    let after_on = env.json(&["sunday", "memory", "status", "--json"]);
+    assert_eq!(
+        after_on["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["agent"] == "t3code")
+            .unwrap()["always"],
+        true
+    );
+
+    // coding_session on T3 Code formats the project title ("openagora"), matching coding_activity.
+    let mut sunday = McpClient::start(&env, "sunday", true);
+    let (single, error) = sunday.call(
+        "coding_session",
+        json!({"agent": "t3code", "id": "thread-1"}),
+        &mut no_questions,
+    );
+    assert!(!error, "{single}");
+    assert!(
+        single.contains("in openagora") && !single.contains("in proj-1"),
+        "{single}"
+    );
+
+    // Clear earlier oneshots by pausing digest, revoking t3code so only claude-code
+    // is always-allowed, adding a fresh Claude prompt, and re-enabling digest via revoking.
+    env.ok(&["sunday", "memory", "digest", "off", "--yes"]);
+    env.ok(&["sessions", "revoke", "t3code"]);
+    env.ok(&["daemon", "stop"]);
+
+    let claude =
+        home.join(".claude/projects/-home-u-code-app/5f0c1d2e-aaaa-4bbb-8ccc-123456789abc.jsonl");
+    let mut text = fs::read_to_string(&claude).unwrap();
+    text.push_str(&format!(
+        "{}\n",
+        json!({"type": "user", "timestamp": iso_ago(0), "message": {"role": "user", "content": "Subset digest check"}})
+    ));
+    fs::write(&claude, text).unwrap();
+
+    // Grant Always to claude-code only and enable digest directly without re-granting t3code.
+    env.ok(&["sessions", "allow", "claude-code"]);
+    fs::write(env.data.join("memory.toml"), "digest = true\n").unwrap();
+    let _again = McpClient::start(&env, "sunday", true);
+    wait_for("subset digest to run without hanging on ungranted t3code", || {
+        !oneshots(&env).is_empty()
+    });
+    let prompt = oneshots(&env).last().unwrap()["prompt"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(prompt.contains("claude-code"), "{prompt}");
+    assert!(!prompt.contains("t3code"), "{prompt}");
+}
